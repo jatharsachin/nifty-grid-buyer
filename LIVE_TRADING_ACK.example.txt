@@ -1,0 +1,4 @@
+I understand this will place real MIS NFO orders.
+Date: YYYY-MM-DD
+Strategy: NIFTY_GRID_BUYER
+Capital: 60000

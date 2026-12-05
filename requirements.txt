@@ -1,0 +1,8 @@
+# Python 3.11 on Windows.
+# openalgo 1.0.47 is the newest official SDK release that supports Python 3.11.
+# Newer 2.x releases require Python 3.12+.
+openalgo==1.0.47
+python-dotenv>=1.0.1,<2.0
+pandas>=2.2.0,<3.0
+numpy>=2.0.0,<3.0
+pytest>=8.0,<10.0
