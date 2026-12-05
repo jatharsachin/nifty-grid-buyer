@@ -195,7 +195,7 @@ These defaults are normative. Environment values may override them only with val
 | `SPREAD_PCT` | `0.006` | fraction of option LTP | Percentage spread allowance. |
 | `OI_POLL_SECONDS` | `180` | seconds | Option-chain OI polling interval. |
 | `GREEKS_POLL_SECONDS` | `20` | seconds | Greeks/IV and VIX polling interval. |
-| `SKIP_EXPIRY_DAY` | `true` | boolean | Skip expiry-day entries unless an allowed roll applies. |
+| `SKIP_EXPIRY_DAY` | `false` | boolean | Skip expiry-day entries unless an allowed roll applies. Same-day expiry trading is enabled by default. |
 | `ALLOW_EXPIRY_DAY_ROLL` | `false` | boolean | Permit rolling to the next expiry when the expiry-day rule requires it. |
 | `PCR_CE_THRESHOLD` | `1.15` | ratio | CE PCR confirmation threshold. |
 | `PCR_PE_THRESHOLD` | `0.85` | ratio | PE PCR confirmation threshold. |
@@ -724,7 +724,8 @@ The risk manager is a deterministic, pure state machine. Prices are rounded to t
 
 Rules:
 
-- Any stop-loss trigger, whether the initial stop or a trailed stop, sets the daily kill switch. A target hit does not.
+- The kill switch activates only on a losing full exit: the initial stop loss when the position's realised P&L is negative, or the daily-loss exit. It does not activate on trailing-stop exits after T1/T2 (breakeven or profitable), on T1/T2/T3 partial exits, on the runner exit, or on the 14:52 square-off. A target hit does not set the kill switch.
+- A trailing-stop exit still counts toward `MAX_TRADES_PER_DAY`, and if its realised P&L for that position is negative it also counts toward `MAX_LOSS_TRADES`.
 - LTP at exactly `active_sl` triggers the stop; LTP at exactly a target triggers that target.
 - Targets are entry-price multiples, not percentages of the current price.
 - If only one lot remains, the target stages must not fully scale out; the runner remains until stop, daily loss, square-off or kill switch.

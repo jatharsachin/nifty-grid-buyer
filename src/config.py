@@ -97,7 +97,7 @@ class StrategyConfig:
     oi_poll_seconds: int = 180
     greeks_poll_seconds: int = 20
     entry_retry_cooldown_seconds: int = 180
-    skip_expiry_day: bool = True
+    skip_expiry_day: bool = False
     allow_expiry_day_roll: bool = False
     interest_rate: float = 0.0
     # 3-layer entry engine settings (PCR gate -> confirmation score -> IV/VIX filter).
@@ -228,6 +228,22 @@ class StrategyConfig:
     def is_data_window(self, now_ist: datetime) -> bool:
         local = ensure_ist(now_ist)
         return self.data_start <= local.timetz() <= time(15, 30, tzinfo=IST)
+
+
+def normalize_run_mode(value: RunMode | str) -> RunMode:
+    """Return the ``RunMode`` for an enum member or its exact string value.
+
+    Raises ``ValueError`` for an unknown value; callers that read persisted
+    rows must decide whether an unknown value is a mismatch or a hard error.
+    """
+
+    if isinstance(value, RunMode):
+        return value
+    text = str(value).strip().upper()
+    try:
+        return RunMode(text)
+    except ValueError as exc:
+        raise ValueError(f"Unknown run mode: {value!r}") from exc
 
 
 @dataclass(frozen=True)

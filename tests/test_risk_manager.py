@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import time
 
 import pytest
@@ -93,8 +94,52 @@ def test_daily_max_loss_forces_exit():
     )
     assert planned.remaining_lots == 0
     assert planned.kill_switch is True
+    assert ActionType.SET_KILL_SWITCH in _types(actions)
     exit_all = next(action for action in actions if action.action_type is ActionType.EXIT_ALL)
     assert exit_all.stage == "DAILY_LOSS"
+
+
+def test_trailing_stop_after_t1_does_not_set_kill_switch():
+    original = replace(
+        state(active_sl=100.0, remaining_lots=2),
+        t1_done=True,
+        t1_exit_qty=150,
+        t1_exit_price=125.0,
+        realized_pnl=(125 - 100) * 2 * 75,
+    )
+    planned, actions = process_tick(original, 100.0, ist(10, 30), settings())
+
+    assert ActionType.EXIT_ALL in _types(actions)
+    assert ActionType.SET_KILL_SWITCH not in _types(actions)
+    assert planned.kill_switch is False
+    assert planned.status == "CLOSED"
+
+
+def test_trailing_stop_after_t2_at_t1_level_does_not_set_kill_switch():
+    original = replace(
+        state(active_sl=125.0, remaining_lots=1),
+        t1_done=True,
+        t2_done=True,
+        t1_exit_qty=150,
+        t2_exit_qty=75,
+        realized_pnl=(125 - 100) * 2 * 75 + (150 - 100) * 75,
+    )
+    planned, actions = process_tick(original, 125.0, ist(10, 30), settings())
+
+    assert ActionType.EXIT_ALL in _types(actions)
+    assert ActionType.SET_KILL_SWITCH not in _types(actions)
+    assert planned.kill_switch is False
+
+
+def test_partial_target_exits_never_set_kill_switch():
+    planned, actions = process_tick(state(initial_lots=4), 200.0, ist(10, 30), settings())
+
+    assert [action.stage for action in actions if action.action_type is ActionType.SELL_PARTIAL] == [
+        "T1",
+        "T2",
+    ]
+    assert ActionType.SET_KILL_SWITCH not in _types(actions)
+    assert planned.kill_switch is False
 
 
 def test_squareoff_forces_exit():
@@ -108,6 +153,8 @@ def test_squareoff_forces_exit():
     exit_all = next(action for action in actions if action.action_type is ActionType.EXIT_ALL)
     assert exit_all.stage == "SQUAREOFF"
     assert exit_all.reason == "square_off"
+    assert ActionType.SET_KILL_SWITCH not in _types(actions)
+    assert planned.kill_switch is False
 
 
 def test_partial_t1_fill_is_restored_without_over_selling():

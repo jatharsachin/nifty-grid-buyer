@@ -8,9 +8,9 @@ from types import SimpleNamespace
 from src.app import NiftyGridBuyerApp, expiry_status_line
 from src.config import RunMode
 from src.journal import Journal
-from src.models import FillRecord, OrderIntentRecord
+from src.models import FillRecord, OrderIntentRecord, TradePosition
 from src.state_store import StateStore
-from tests.helpers import ist, trade_date
+from tests.helpers import expiry_date, ist, state, trade_date
 
 
 class FakeLogger:
@@ -219,3 +219,64 @@ def test_signal_journal_records_expiry_fields_and_parent_entry(tmp_path):
     assert details["effective_max_trades"] == 1
     assert details["expiry_day_trade_used"] is True
     assert details["parent_entry_id"] == "parent-1"
+
+# ------------------------------------------------ kill switch vs trade counts
+def _position_with(state_overrides: dict) -> TradePosition:
+    position_state = state()
+    for key, value in state_overrides.items():
+        setattr(position_state, key, value)
+    return TradePosition(
+        state=position_state,
+        trade_date=trade_date(),
+        strike=20000,
+        expiry=expiry_date(),
+        tick_size=0.05,
+        freeze_qty=150,
+        exchange="NFO",
+        mode="DRY_RUN",
+        run_id="run-1",
+    )
+
+
+def test_trailing_sl_exit_counts_trade_and_loss_but_not_kill_switch(tmp_path):
+    store = _store(tmp_path)
+    try:
+        journal = Journal(tmp_path / "journal.csv", mode="DRY_RUN", clock=ist)
+        app = _app(store)
+        app.journal = journal
+        # The entry already counted one trade; the exit's realised P&L is negative.
+        store.get_or_create_trading_day(trade_date(), ist())
+        day = store.update_trading_day(trade_date(), trades_count=1)
+        position = _position_with(
+            dict(remaining_lots=0, status="CLOSED", realized_pnl=-150.0, kill_switch=False)
+        )
+        app._position = position
+
+        app._close_position(position.state, day, ist())
+
+        day = store.get_trading_day(trade_date())
+        assert day.trades_count == 1  # one logical trade, counted at entry
+        assert day.loss_trades == 1
+        assert day.kill_switch is False
+    finally:
+        store.close()
+
+
+def test_squareoff_exit_does_not_set_kill_switch(tmp_path):
+    store = _store(tmp_path)
+    try:
+        app = _app(store)
+        app.journal = Journal(tmp_path / "journal.csv", mode="DRY_RUN", clock=ist)
+        day = store.get_or_create_trading_day(trade_date(), ist())
+        position = _position_with(
+            dict(remaining_lots=0, status="CLOSED", realized_pnl=250.0, kill_switch=False)
+        )
+        app._position = position
+
+        app._close_position(position.state, day, ist())
+
+        day = store.get_trading_day(trade_date())
+        assert day.kill_switch is False
+        assert day.loss_trades == 0
+    finally:
+        store.close()

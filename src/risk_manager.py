@@ -140,7 +140,7 @@ def process_tick(
             price,
             reason="square_off",
             stage="SQUAREOFF",
-            set_kill=True,
+            set_kill=False,
         ))
         new_state.status = "CLOSED"
         return new_state, actions
@@ -157,12 +157,18 @@ def process_tick(
         return new_state, actions
 
     if price <= new_state.active_sl:
+        # Only a losing full exit arms the kill switch. A trailing stop after
+        # T1/T2 is at breakeven or better and must not stop the day.
+        exit_pnl = (
+            new_state.realized_pnl
+            + (price - new_state.entry_price) * new_state.remaining_lots * new_state.lot_size
+        )
         actions.extend(_force_exit(
             new_state,
             price,
             reason="stop_loss",
             stage="SL",
-            set_kill=True,
+            set_kill=exit_pnl < 0,
         ))
         new_state.status = "CLOSED"
         return new_state, actions

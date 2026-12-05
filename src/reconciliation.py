@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
+from .config import RunMode, normalize_run_mode
 from .models import OrderIntentRecord, PositionSnapshot, TradePosition
 
 
@@ -27,15 +28,16 @@ def reconcile_startup(
     store: Any,
     broker: Any,
     execution: Any,
-    mode: str,
+    mode: RunMode | str,
     trade_date: date,
     strategy_name: str,
     logger: Any,
 ) -> RecoveryReport:
     reasons: list[str] = []
     details: dict[str, Any] = {}
+    selected_mode = normalize_run_mode(mode)
 
-    if str(mode).upper() == "DRY_RUN":
+    if selected_mode is RunMode.DRY_RUN:
         positions = store.load_positions(open_only=True)
         report = RecoveryReport(
             safe_mode=False,
@@ -62,7 +64,7 @@ def reconcile_startup(
     unfinished = [
         intent
         for intent in store.list_unfinished_intents()
-        if str(intent.mode).upper() == str(mode).upper()
+        if _intent_matches_mode(intent.mode, selected_mode)
     ]
     details["unfinished_intents"] = len(unfinished)
     for intent in unfinished:
@@ -271,6 +273,19 @@ def _net_quantity(
             continue
         total += int(item.quantity)
     return total
+
+
+def _intent_matches_mode(stored_mode: str, selected: RunMode) -> bool:
+    """Compare a persisted intent mode against the enum selected for this run.
+
+    An unknown persisted value is never treated as a match, so it is
+    reconciled instead of being silently ignored.
+    """
+
+    try:
+        return normalize_run_mode(stored_mode) is selected
+    except ValueError:
+        return False
 
 
 def _mark_safe(store: Any, trade_date: date, logger: Any, report: RecoveryReport) -> None:

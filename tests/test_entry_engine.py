@@ -908,3 +908,96 @@ def test_expiry_day_without_signal_has_zero_trades_and_no_entry():
     assert decision.allowed is False
     assert decision.trades_today == 0
     assert engine.setup_counters["entries_taken_today"] == 0
+
+def test_expiry_day_limit_blocks_entries_regardless_of_kill_switch():
+    for kill in (False, True):
+        market = _ce_market(is_expiry_day=True)
+        engine = EntryEngine(_expiry_settings())
+        _seed_iv(engine, market.candidates[(20100.0, "CE")].symbol)
+
+        decision = engine.evaluate(
+            now_ist=NOW,
+            market=market,
+            account=_account(trades_today=1, kill_switch=kill),
+        )
+
+        assert decision.allowed is False
+        assert decision.hard_gate_results["max_trades"].startswith("FAIL")
+        assert any(
+            "expiry-day maximum of 1 trade already used" in reason
+            for reason in decision.reasons
+        )
+
+# ------------------------------------------------- layer 3 verifications
+def test_ce_equality_with_signal_high_is_not_a_breakout():
+    engine, market = _armed_ce_engine()
+
+    equal = engine.evaluate(
+        now_ist=NOW + timedelta(minutes=1),
+        market=replace(market, futures_ltp=_ce_candle().high),
+        account=_account(),
+    )
+    assert equal.allowed is False
+    assert equal.breakout_status.startswith("WAITING")
+
+    crossed = engine.evaluate(
+        now_ist=NOW + timedelta(minutes=2),
+        market=replace(market, futures_ltp=_ce_candle().high + 10),
+        account=_account(),
+    )
+    assert crossed.allowed is True
+    assert crossed.breakout_status.startswith("TRIGGERED")
+
+
+def test_pe_equality_with_signal_low_is_not_a_breakdown():
+    engine, market = _armed_pe_engine()
+
+    equal = engine.evaluate(
+        now_ist=NOW + timedelta(minutes=1),
+        market=replace(market, futures_ltp=_pe_candle().low),
+        account=_account(),
+    )
+    assert equal.allowed is False
+    assert equal.breakout_status.startswith("WAITING")
+
+    crossed = engine.evaluate(
+        now_ist=NOW + timedelta(minutes=2),
+        market=replace(market, futures_ltp=_pe_candle().low - 10),
+        account=_account(),
+    )
+    assert crossed.allowed is True
+    assert crossed.breakout_status.startswith("TRIGGERED")
+
+
+def test_breakout_failing_live_fut_vwap_is_rejected_without_consuming_setup():
+    engine, market = _armed_ce_engine()
+
+    decision = engine.evaluate(
+        now_ist=NOW + timedelta(minutes=1),
+        market=replace(market, futures_ltp=20160.0, vwap=20200.0),
+        account=_account(),
+    )
+
+    assert decision.allowed is False
+    assert decision.breakout_status.startswith("REJECTED")
+    assert engine.armed_setup is not None
+    assert engine.armed_setup.used is False
+
+
+def test_breakout_failing_option_vwap_is_rejected_without_consuming_setup():
+    engine, market = _armed_ce_engine()
+    weak_options = {
+        key: replace(value, option_vwap=value.ltp + 50.0)
+        for key, value in market.candidates.items()
+    }
+
+    decision = engine.evaluate(
+        now_ist=NOW + timedelta(minutes=1),
+        market=replace(market, futures_ltp=20160.0, candidates=weak_options),
+        account=_account(),
+    )
+
+    assert decision.allowed is False
+    assert decision.breakout_status.startswith("REJECTED")
+    assert engine.armed_setup is not None
+    assert engine.armed_setup.used is False

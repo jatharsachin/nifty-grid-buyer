@@ -77,7 +77,7 @@ def test_default_times_and_capital_are_safe(tmp_path):
     assert default.total_capital == 300_000
     assert default.trade_capital_pct == 0.30
     assert default.initial_sl_pct == 0.20
-    assert default.skip_expiry_day is True
+    assert default.skip_expiry_day is False
     assert default.oi_poll_seconds == 180
     assert default.entry_start == time(10, 15, tzinfo=IST)
     assert default.entry_end == time(13, 45, tzinfo=IST)
