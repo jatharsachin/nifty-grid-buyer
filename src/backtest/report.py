@@ -85,6 +85,8 @@ def _markdown(result: BacktestResult, *, start: date, end: date) -> str:
     for key in (
         "trading_days",
         "zero_trade_days",
+        "fut_proxy_days",
+        "no_fut_days",
         "setups_armed",
         "setups_expired_unused",
         "anti_chase_blocks",

@@ -644,8 +644,15 @@ class OpenAlgoClient:
                 raise OpenAlgoError(f"{method_name} returned an unexpected response type")
             status = str(response.get("status", "")).lower()
             if status == "error":
-                message = sanitize_text(response.get("message", "unknown error"), (self._api_key,))
+                raw_message = response.get(
+                    "message", response.get("errmsg", response.get("error", "unknown error"))
+                )
+                message = sanitize_text(raw_message, (self._api_key,))
                 error_type = sanitize_text(response.get("error_type", ""), (self._api_key,))
+                code = sanitize_text(
+                    response.get("code", response.get("status_code", "")),
+                    (self._api_key,),
+                )
                 if (
                     retryable
                     and _is_rate_limit(f"{message} {error_type}")
@@ -667,8 +674,14 @@ class OpenAlgoClient:
                     f"{method_name} returned an error",
                     method=method_name,
                     args=safe_args,
-                    error=message,
-                    error_type=error_type,
+                    broker={
+                        "status": status,
+                        "message": message,
+                        "errmsg": sanitize_text(response.get("errmsg", ""), (self._api_key,)),
+                        "error": sanitize_text(response.get("error", ""), (self._api_key,)),
+                        "code": code,
+                        "error_type": error_type,
+                    },
                 )
                 raise OpenAlgoRejectedError(f"{method_name} error: {message}")
             self.logger.info(

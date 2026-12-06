@@ -121,6 +121,7 @@ def load_cached_day(directory: Path, trade_date: date) -> DayData | None:
         lot_size=(
             int(coverage["lot_size"]) if coverage.get("lot_size") else None
         ),
+        fut_proxy=str(coverage.get("fut_proxy") or ""),
     )
     for path in sorted(directory.glob("opt_*.csv")):
         parts = path.stem.split("_")

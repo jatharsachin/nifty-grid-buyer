@@ -46,6 +46,7 @@ class DayData:
         default_factory=list
     )
     iv_samples: list[tuple[datetime, str, float]] = field(default_factory=list)
+    fut_proxy: str = ""
 
     @property
     def has_data(self) -> bool:
@@ -103,6 +104,8 @@ class DayResult:
     counters: dict[str, int] = field(default_factory=dict)
     reject_reasons: dict[str, int] = field(default_factory=dict)
     evaluations: int = 0
+    has_fut: bool = True
+    fut_proxy: str = ""
 
     @property
     def net_pnl(self) -> float:

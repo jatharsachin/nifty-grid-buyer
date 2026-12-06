@@ -80,7 +80,9 @@ def run_backtest(
 
 
 def _run_day(day: DayData, strategy: StrategyConfig, opts: BacktestOptions) -> DayResult:
-    result = DayResult(trade_date=day.trade_date)
+    result = DayResult(
+        trade_date=day.trade_date, has_fut=day.has_data, fut_proxy=day.fut_proxy
+    )
     fut = sorted(day.fut, key=lambda bar: bar.timestamp)
     if not fut:
         return result
@@ -635,6 +637,8 @@ def _summarise(trades: list[TradeRecord], days: list[DayResult]) -> dict[str, An
     return {
         "trading_days": len(days),
         "zero_trade_days": sum(1 for day in days if not day.trades),
+        "fut_proxy_days": sum(1 for day in days if day.fut_proxy and day.has_fut),
+        "no_fut_days": sum(1 for day in days if not day.has_fut),
         "setups_armed": counters.get("setups_armed_today", 0),
         "setups_expired_unused": counters.get("setups_expired_unused_today", 0),
         "anti_chase_blocks": counters.get("setups_blocked_by_anti_chase_today", 0),

@@ -259,3 +259,136 @@ def test_downloader_retries_with_backoff(tmp_path):
 
     assert attempts["count"] >= 2
     assert sleeps == [2.0]
+
+# ---------------------------------------------- downloader error handling
+class NoDataClient:
+    def __init__(self, message: str = "No data available for the specified period") -> None:
+        self.message = message
+        self.calls = 0
+
+    def history(self, **kwargs):
+        self.calls += 1
+        raise RuntimeError(self.message)
+
+
+def _download(client, master, tmp_path, sleep_list=None, start=DAY):
+    return download_range(
+        client=client,
+        master=master,
+        start=start,
+        end=start,
+        data_dir=tmp_path / "data",
+        sleep=(sleep_list.append if sleep_list is not None else (lambda seconds: None)),
+    )
+
+
+def test_weekend_dates_make_no_history_call(tmp_path):
+    client = FakeHistoryClient({})
+
+    coverage = download_range(
+        client=client,
+        master=FakeMaster(),
+        start=date(2026, 12, 5),
+        end=date(2026, 12, 6),
+        data_dir=tmp_path / "data",
+        sleep=lambda seconds: None,
+    )
+
+    assert client.calls == []
+    assert set(coverage) == {"2026-12-05", "2026-12-06"}
+    assert all(entry.get("market_closed") for entry in coverage.values())
+
+
+def test_no_data_is_not_retried(tmp_path):
+    client = NoDataClient()
+    sleeps: list[float] = []
+
+    coverage = _download(client, FakeMaster(), tmp_path, sleeps)
+
+    assert sleeps == []
+    assert client.calls == 3  # fut, spot, vix - each once, options have no spot
+    entry = coverage[DAY.isoformat()]
+    assert entry["market_closed"] is True
+    assert "No data available" in " ".join(entry["notes"])
+
+
+def test_non_retryable_broker_errors_are_not_retried(tmp_path):
+    client = NoDataClient("Invalid symbol")
+    sleeps: list[float] = []
+
+    coverage = _download(client, FakeMaster(), tmp_path, sleeps)
+
+    assert sleeps == []
+    assert client.calls == 3
+    entry = coverage[DAY.isoformat()]
+    assert entry["series"]["fut"] == "fut_unavailable"
+    assert "Invalid symbol" in " ".join(entry["notes"])
+
+
+def test_retryable_errors_back_off_at_most_three_tries(tmp_path):
+    class Flaky:
+        def __init__(self):
+            self.calls = 0
+
+        def history(self, **kwargs):
+            self.calls += 1
+            raise RuntimeError("connection timeout")
+
+    client = Flaky()
+    sleeps: list[float] = []
+
+    _download(client, FakeMaster(), tmp_path, sleeps)
+
+    # 3 tries for fut, spot and vix: two backoff sleeps each (2s, 4s).
+    assert sleeps == [2.0, 4.0, 2.0, 4.0, 2.0, 4.0]
+
+
+def test_proxy_fut_is_used_when_the_nearest_contract_has_no_history(tmp_path):
+    def contract(symbol):
+        return InstrumentSpec(
+            symbol=symbol, exchange="NFO", name=f"NIFTY {symbol}", instrument_type="FUT",
+            lot_size=65, tick_size=0.1,
+        )
+
+    class ProxyMaster(FakeMaster):
+        def nearest_future(self, trade_date):
+            return contract("NIFTY01JAN26FUT")
+
+        def nifty_futures(self, today):
+            return [contract("NIFTY01JAN26FUT"), contract("NIFTY05FEB26FUT")]
+
+    class ProxyClient(FakeHistoryClient):
+        def history(self, *, symbol, exchange, interval, start_date, end_date):
+            self.calls.append((symbol, exchange))
+            if symbol == "NIFTY01JAN26FUT":
+                raise RuntimeError("No data available for the specified period")
+            return _frame()
+
+    coverage = _download(ProxyClient({}), ProxyMaster(), tmp_path)
+
+    entry = coverage[DAY.isoformat()]
+    assert entry["series"]["fut"] == "ok"
+    assert entry["fut_proxy"] == "NIFTY05FEB26FUT"
+    assert (tmp_path / "data" / DAY.isoformat() / "fut.csv").exists()
+
+
+def test_backtest_summary_counts_proxy_and_missing_fut_days(tmp_path):
+    from src.backtest.engine import run_backtest
+    from src.backtest.report import write_report
+
+    proxy_day = _trading_day()
+    proxy_day.fut_proxy = "NIFTY05FEB26FUT"
+    missing_day = DayData(trade_date=DAY.replace(day=6))
+    result = run_backtest([proxy_day, missing_day], settings())
+
+    assert result.summary["fut_proxy_days"] == 1
+    assert result.summary["no_fut_days"] == 1
+    assert "by_premium_source" in result.summary  # real/synthetic split kept
+
+    _, md_path = write_report(
+        result, start=DAY, end=DAY, output_dir=tmp_path / "report"
+    )
+    markdown = md_path.read_text(encoding="utf-8")
+    assert "fut_proxy_days" in markdown
+    assert "no_fut_days" in markdown
+    assert "PCR and writer-trap not tested" in markdown
