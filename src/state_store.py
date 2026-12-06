@@ -29,6 +29,12 @@ _DAY_COUNTER_COLUMNS = (
     "setups_blocked_by_anti_chase_today",
     "breakouts_triggered_today",
     "entries_taken_today",
+    "iv_solve_ok_today",
+    "iv_solve_failed_today",
+    "iv_fail_below_intrinsic_today",
+    "iv_fail_outside_bracket_today",
+    "iv_fail_expired_today",
+    "iv_fail_other_today",
 )
 ACTIVE_INTENT_STATUSES = ("INTENT", "SENDING", "OPEN", "PARTIAL", "UNKNOWN")
 TERMINAL_INTENT_STATUSES = ("FILLED", "REJECTED", "CANCELLED", "SIMULATED")
@@ -66,7 +72,13 @@ CREATE TABLE IF NOT EXISTS trading_days (
     setups_expired_unused_today INTEGER NOT NULL DEFAULT 0,
     setups_blocked_by_anti_chase_today INTEGER NOT NULL DEFAULT 0,
     breakouts_triggered_today INTEGER NOT NULL DEFAULT 0,
-    entries_taken_today INTEGER NOT NULL DEFAULT 0
+    entries_taken_today INTEGER NOT NULL DEFAULT 0,
+    iv_solve_ok_today INTEGER NOT NULL DEFAULT 0,
+    iv_solve_failed_today INTEGER NOT NULL DEFAULT 0,
+    iv_fail_below_intrinsic_today INTEGER NOT NULL DEFAULT 0,
+    iv_fail_outside_bracket_today INTEGER NOT NULL DEFAULT 0,
+    iv_fail_expired_today INTEGER NOT NULL DEFAULT 0,
+    iv_fail_other_today INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS positions (
@@ -313,6 +325,9 @@ class StateStore:
             "setups_armed_today", "setups_expired_unused_today",
             "setups_blocked_by_anti_chase_today", "breakouts_triggered_today",
             "entries_taken_today",
+            "iv_solve_ok_today", "iv_solve_failed_today",
+            "iv_fail_below_intrinsic_today", "iv_fail_outside_bracket_today",
+            "iv_fail_expired_today", "iv_fail_other_today",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if updates:
@@ -721,6 +736,12 @@ def _trading_day_from_row(row: sqlite3.Row) -> TradingDay:
         setups_blocked_by_anti_chase_today=int(row["setups_blocked_by_anti_chase_today"]),
         breakouts_triggered_today=int(row["breakouts_triggered_today"]),
         entries_taken_today=int(row["entries_taken_today"]),
+        iv_solve_ok_today=int(row["iv_solve_ok_today"]),
+        iv_solve_failed_today=int(row["iv_solve_failed_today"]),
+        iv_fail_below_intrinsic_today=int(row["iv_fail_below_intrinsic_today"]),
+        iv_fail_outside_bracket_today=int(row["iv_fail_outside_bracket_today"]),
+        iv_fail_expired_today=int(row["iv_fail_expired_today"]),
+        iv_fail_other_today=int(row["iv_fail_other_today"]),
     )
 
 

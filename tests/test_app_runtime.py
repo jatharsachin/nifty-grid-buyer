@@ -3,18 +3,24 @@ from __future__ import annotations
 import csv
 import json
 from collections import deque
+from dataclasses import replace
 from datetime import date, timedelta
 
 import pytest
 
-from src.app import MarketContract, NiftyGridBuyerApp, quote_usable_for_entry
+from src.app import (
+    MarketContract,
+    NiftyGridBuyerApp,
+    classify_iv_failure,
+    quote_usable_for_entry,
+)
 from src.config import AppConfig, EnvConfig, IST, RunMode
 from src.entry_engine import EntryDecision
 from src.feed import MarketData, PriceSnapshot, Tick
 from src.instruments import ExpiryChoice, InstrumentSpec
 from src.journal import Journal
 from src.models import EntryExecution, ExitExecution, PositionSnapshot, TradePosition
-from src.oa_client import Quote
+from src.oa_client import ChainLeg, OptionChainSnapshot, Quote
 from src.state_store import StateStore
 from tests.helpers import candidate, ist, settings, state
 
@@ -75,12 +81,16 @@ class FakeClient:
     def __init__(self) -> None:
         self.quotes_calls: list[tuple[str, str]] = []
         self.quote_result = None
+        self.chain = None
 
     def quotes(self, symbol: str, exchange: str):
         self.quotes_calls.append((symbol, exchange))
         if isinstance(self.quote_result, Exception):
             raise self.quote_result
         return self.quote_result
+
+    def option_chain(self, underlying, exchange, expiry, *, strike_count=None):
+        return self.chain
 
 
 class FakeExecution:
@@ -935,5 +945,176 @@ def test_stale_warning_is_throttled_to_once_per_ten_seconds(tmp_path):
         h.app._manage_position(NOW + timedelta(seconds=11), h.day)
         assert len(stale_warnings()) == 2
         assert h.execution.exit_calls == []
+    finally:
+        h.close()
+
+# ============================================================ IV diagnostics
+def _chain(prices: dict[tuple[float, str], float] | None = None) -> OptionChainSnapshot:
+    prices = prices or {}
+    legs = {}
+    for strike, option_type in (
+        (20100.0, "CE"),
+        (20050.0, "CE"),
+        (20100.0, "PE"),
+        (20150.0, "PE"),
+    ):
+        ltp = prices.get((strike, option_type), 120.0)
+        legs[(strike, option_type)] = ChainLeg(
+            symbol=f"NIFTY05JAN26{int(strike)}{option_type}",
+            strike=strike,
+            option_type=option_type,
+            ltp=ltp,
+            bid=ltp - 0.5,
+            ask=ltp + 0.5,
+            oi=1000.0,
+            volume=100.0,
+            lot_size=75,
+            tick_size=0.05,
+        )
+    return OptionChainSnapshot(
+        underlying="NIFTY",
+        underlying_ltp=20090.0,
+        atm_strike=20100.0,
+        expiry=EXPIRY,
+        legs=legs,
+    )
+
+
+def test_iv_failure_classification():
+    assert (
+        classify_iv_failure("Option price is below its discounted intrinsic value")
+        == "iv_fail_below_intrinsic_today"
+    )
+    assert (
+        classify_iv_failure(
+            "Option price is outside the volatility solver range; check the quote"
+        )
+        == "iv_fail_outside_bracket_today"
+    )
+    assert (
+        classify_iv_failure("Option expiry is not in the future")
+        == "iv_fail_expired_today"
+    )
+    assert classify_iv_failure("anything else") == "iv_fail_other_today"
+
+
+def test_iv_success_increments_the_ok_counter(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.client.chain = _chain()
+
+        candidates = h.app._build_candidates(
+            now=NOW, spot=20090.0, forward=20150.0
+        )
+        h.app._sync_iv_counters(h.day)
+
+        day = h.refetch_day()
+        assert day.iv_solve_ok_today >= 1
+        assert day.iv_solve_failed_today == 0
+        assert all(item.iv is not None for item in candidates.values())
+    finally:
+        h.close()
+
+
+def test_iv_below_intrinsic_increments_the_right_counter(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.client.chain = _chain({(20100.0, "CE"): 10.0})
+
+        candidates = h.app._build_candidates(
+            now=NOW, spot=20090.0, forward=20150.0
+        )
+        h.app._sync_iv_counters(h.day)
+
+        day = h.refetch_day()
+        assert day.iv_fail_below_intrinsic_today == 1
+        assert day.iv_solve_failed_today == 1
+        assert candidates[(20100.0, "CE")].iv is None  # unchanged behaviour
+    finally:
+        h.close()
+
+
+def test_iv_outside_bracket_increments_the_right_counter(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        # Far above the Black-76 price at the solver's maximum volatility.
+        h.client.chain = _chain({(20100.0, "CE"): 5000.0})
+
+        h.app._build_candidates(now=NOW, spot=20090.0, forward=20150.0)
+        h.app._sync_iv_counters(h.day)
+
+        day = h.refetch_day()
+        assert day.iv_fail_outside_bracket_today == 1
+        assert day.iv_solve_failed_today == 1
+    finally:
+        h.close()
+
+
+def test_iv_expired_expiry_increments_the_right_counter(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.app._contract = replace(h.app._contract, option_expiry=date(2026, 1, 1))
+        h.client.chain = _chain()
+
+        h.app._build_candidates(now=NOW, spot=20090.0, forward=20150.0)
+        h.app._sync_iv_counters(h.day)
+
+        day = h.refetch_day()
+        assert day.iv_fail_expired_today == 4  # every leg is past expiry
+    finally:
+        h.close()
+
+
+def test_iv_failure_warning_is_throttled_per_symbol_per_minute(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.client.chain = _chain({(20100.0, "CE"): 10.0})
+
+        h.app._build_candidates(now=NOW, spot=20090.0, forward=20150.0)
+        h.app._build_candidates(now=NOW + timedelta(seconds=30), spot=20090.0, forward=20150.0)
+        h.app._build_candidates(now=NOW + timedelta(seconds=61), spot=20090.0, forward=20150.0)
+
+        warnings = [
+            event for event in h.logger.events
+            if event[0] == "WARNING" and "IV solve failed" in event[2]
+        ]
+        assert len(warnings) == 2  # first at NOW, then again after one minute
+        data = warnings[0][3]
+        assert data["symbol"] == "NIFTY05JAN2620100CE"
+        assert data["strike"] == 20100.0
+        assert data["option_type"] == "CE"
+        assert data["option_price"] == 10.0
+        assert data["forward_price"] == 20150.0
+        assert data["minutes_to_expiry"] > 0
+        assert "intrinsic" in data["error"]
+    finally:
+        h.close()
+
+
+def test_daily_summary_journals_all_six_iv_counters(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        h.day = h.store.update_trading_day(
+            h.app.today,
+            iv_solve_ok_today=42,
+            iv_solve_failed_today=7,
+            iv_fail_below_intrinsic_today=2,
+            iv_fail_outside_bracket_today=3,
+            iv_fail_expired_today=1,
+            iv_fail_other_today=1,
+        )
+
+        h.app._write_daily_summary(h.day)
+
+        rows = _journal_rows(h.journal.path)
+        summary = next(row for row in rows if row["event"] == "DAILY_SUMMARY")
+        details = json.loads(summary["details"])
+        assert details["iv_solve_ok_today"] == 42
+        assert details["iv_solve_failed_today"] == 7
+        assert details["iv_fail_below_intrinsic_today"] == 2
+        assert details["iv_fail_outside_bracket_today"] == 3
+        assert details["iv_fail_expired_today"] == 1
+        assert details["iv_fail_other_today"] == 1
+        assert details["iv_status"] == "IV 42/7"
     finally:
         h.close()

@@ -21,7 +21,7 @@ from .entry_engine import (
     OptionCandidate,
 )
 from .feed import FeedManager, MarketData, PriceSnapshot
-from .greeks import GreeksError, compute_greeks
+from .greeks import GreeksError, compute_greeks, time_to_expiry
 from .instruments import (
     ExpiryChoice,
     InstrumentMaster,
@@ -97,6 +97,29 @@ def quote_usable_for_entry(snapshot: Any) -> bool:
     return str(getattr(snapshot, "source", "")) != "rest_no_exchange_ts"
 
 
+IV_COUNTER_KEYS = (
+    "iv_solve_ok_today",
+    "iv_solve_failed_today",
+    "iv_fail_below_intrinsic_today",
+    "iv_fail_outside_bracket_today",
+    "iv_fail_expired_today",
+    "iv_fail_other_today",
+)
+
+
+def classify_iv_failure(message: Any) -> str:
+    """Map a solver error message to its diagnostic counter (no behaviour)."""
+
+    text = str(message).lower()
+    if "below its discounted intrinsic" in text:
+        return "iv_fail_below_intrinsic_today"
+    if "outside the volatility solver range" in text:
+        return "iv_fail_outside_bracket_today"
+    if "expiry is not in the future" in text:
+        return "iv_fail_expired_today"
+    return "iv_fail_other_today"
+
+
 class NiftyGridBuyerApp:
     def __init__(
         self,
@@ -165,6 +188,9 @@ class NiftyGridBuyerApp:
             "breakouts_triggered_today": 0,
             "entries_taken_today": 0,
         }
+        self._iv_counters: dict[str, int] = {key: 0 for key in IV_COUNTER_KEYS}
+        self._last_iv_counters: dict[str, int] = {key: 0 for key in IV_COUNTER_KEYS}
+        self._last_iv_warning_at: dict[str, datetime] = {}
         self._last_signal_key = ""
         self._last_signal_at: datetime | None = None
         self._last_warning_at: datetime | None = None
@@ -494,12 +520,19 @@ class NiftyGridBuyerApp:
             self._write_daily_summary(day)
 
     def _write_daily_summary(self, day: Any) -> None:
+        self._sync_iv_counters(day)
         counters = {
             "setups_armed_today": day.setups_armed_today,
             "setups_expired_unused_today": day.setups_expired_unused_today,
             "setups_blocked_by_anti_chase_today": day.setups_blocked_by_anti_chase_today,
             "breakouts_triggered_today": day.breakouts_triggered_today,
             "entries_taken_today": day.entries_taken_today,
+            "iv_solve_ok_today": day.iv_solve_ok_today,
+            "iv_solve_failed_today": day.iv_solve_failed_today,
+            "iv_fail_below_intrinsic_today": day.iv_fail_below_intrinsic_today,
+            "iv_fail_outside_bracket_today": day.iv_fail_outside_bracket_today,
+            "iv_fail_expired_today": day.iv_fail_expired_today,
+            "iv_fail_other_today": day.iv_fail_other_today,
         }
         status = expiry_status_line(
             self._is_expiry_day(), day.trades_count, self._effective_max_trades()
@@ -511,6 +544,7 @@ class NiftyGridBuyerApp:
             loss_trades=day.loss_trades,
             realized_pnl=day.realized_pnl,
             expiry_status=status,
+            iv_status=f"IV {day.iv_solve_ok_today}/{day.iv_solve_failed_today}",
             **counters,
         )
         self.journal.append(
@@ -520,6 +554,7 @@ class NiftyGridBuyerApp:
             details={
                 "trades": day.trades_count,
                 "loss_trades": day.loss_trades,
+                "iv_status": f"IV {day.iv_solve_ok_today}/{day.iv_solve_failed_today}",
                 **counters,
             },
         )
@@ -527,6 +562,7 @@ class NiftyGridBuyerApp:
             print(
                 "SUMMARY "
                 + " ".join(f"{key}={value}" for key, value in counters.items())
+                + f" IV {day.iv_solve_ok_today}/{day.iv_solve_failed_today}"
                 + f" trades={day.trades_count} realized_pnl={day.realized_pnl:.2f}"
                 + (f" {status}" if status else "")
             )
@@ -549,6 +585,57 @@ class NiftyGridBuyerApp:
         self.store.update_trading_day(self.today, **persisted)
         for key, value in persisted.items():
             setattr(day, key, value)
+
+    def _sync_iv_counters(self, day: Any) -> None:
+        updates = {
+            key: value - self._last_iv_counters.get(key, 0)
+            for key, value in self._iv_counters.items()
+        }
+        updates = {key: delta for key, delta in updates.items() if delta}
+        self._last_iv_counters = dict(self._iv_counters)
+        if not updates:
+            return
+        persisted = {
+            key: int(getattr(day, key, 0)) + delta for key, delta in updates.items()
+        }
+        self.store.update_trading_day(self.today, **persisted)
+        for key, value in persisted.items():
+            setattr(day, key, value)
+
+    def _record_iv_success(self) -> None:
+        self._iv_counters["iv_solve_ok_today"] += 1
+
+    def _record_iv_failure(
+        self,
+        *,
+        symbol: str,
+        strike: float,
+        option_type: str,
+        option_price: float,
+        forward_price: float,
+        minutes_to_expiry: float,
+        now: datetime,
+        error: Any,
+    ) -> None:
+        """Count one solver failure and log the first one per symbol/minute."""
+
+        self._iv_counters["iv_solve_failed_today"] += 1
+        self._iv_counters[classify_iv_failure(error)] += 1
+        last = self._last_iv_warning_at.get(symbol)
+        if last is not None and (now - last).total_seconds() < 60.0:
+            return
+        self._last_iv_warning_at[symbol] = now
+        self.logger.warning(
+            "IV",
+            "IV solve failed for candidate",
+            symbol=symbol,
+            strike=strike,
+            option_type=option_type,
+            option_price=option_price,
+            forward_price=forward_price,
+            minutes_to_expiry=round(float(minutes_to_expiry), 2),
+            error=str(error),
+        )
 
     def _maybe_enter(self, now: datetime, day: Any) -> None:
         if self._contract is None or self._master is None:
@@ -603,6 +690,7 @@ class NiftyGridBuyerApp:
             spot=spot_snapshot.ltp,
             forward=future_snapshot.ltp,
         )
+        self._sync_iv_counters(day)
         require_funds = self.mode is not RunMode.DRY_RUN
         funds: float | None = None
         if require_funds:
@@ -1506,6 +1594,15 @@ class NiftyGridBuyerApp:
             delta = None
             if ltp > 0 and forward > 0:
                 try:
+                    minutes_to_expiry = (
+                        time_to_expiry(now, self._contract.option_expiry)
+                        * 365.0
+                        * 24.0
+                        * 60.0
+                    )
+                except GreeksError:
+                    minutes_to_expiry = 0.0
+                try:
                     greeks = compute_greeks(
                         option_price=ltp,
                         forward_price=forward,
@@ -1515,11 +1612,33 @@ class NiftyGridBuyerApp:
                         option_type=option_type,
                         interest_rate=self.settings.interest_rate,
                     )
+                except GreeksError as exc:
+                    # Observability only: IV stays None and no entry rule changes.
+                    self._record_iv_failure(
+                        symbol=leg.symbol,
+                        strike=float(strike),
+                        option_type=option_type,
+                        option_price=float(ltp),
+                        forward_price=float(forward),
+                        minutes_to_expiry=minutes_to_expiry,
+                        now=now,
+                        error=str(exc),
+                    )
+                except Exception as exc:  # noqa: BLE001 - a bad quote must not stop entry.
+                    self._record_iv_failure(
+                        symbol=leg.symbol,
+                        strike=float(strike),
+                        option_type=option_type,
+                        option_price=float(ltp),
+                        forward_price=float(forward),
+                        minutes_to_expiry=minutes_to_expiry,
+                        now=now,
+                        error=str(exc),
+                    )
+                else:
                     iv = greeks.implied_volatility
                     delta = greeks.delta
-                except Exception:  # noqa: BLE001 - a bad quote must not stop entry.
-                    iv = None
-                    delta = None
+                    self._record_iv_success()
             result[(round(float(strike), 6), option_type)] = OptionCandidate(
                 symbol=leg.symbol,
                 strike=float(strike),
@@ -1715,6 +1834,7 @@ class NiftyGridBuyerApp:
             trades=day.trades_count,
             losses=day.loss_trades,
             daily_pnl=day.realized_pnl,
+            iv_status=f"IV {day.iv_solve_ok_today}/{day.iv_solve_failed_today}",
             expiry_status=expiry_status_line(
                 self._is_expiry_day(), day.trades_count, self._effective_max_trades()
             ),

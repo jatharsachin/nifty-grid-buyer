@@ -193,6 +193,12 @@ class TradingDay:
     setups_blocked_by_anti_chase_today: int = 0
     breakouts_triggered_today: int = 0
     entries_taken_today: int = 0
+    iv_solve_ok_today: int = 0
+    iv_solve_failed_today: int = 0
+    iv_fail_below_intrinsic_today: int = 0
+    iv_fail_outside_bracket_today: int = 0
+    iv_fail_expired_today: int = 0
+    iv_fail_other_today: int = 0
 
 
 @dataclass(frozen=True)
