@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import csv
 import json
+from collections import deque
 from datetime import date, timedelta
+
+import pytest
 
 from src.app import MarketContract, NiftyGridBuyerApp, quote_usable_for_entry
 from src.config import AppConfig, EnvConfig, IST, RunMode
@@ -811,5 +814,126 @@ def test_exit_journal_records_timestampless_rest_source(tmp_path):
         rows = _journal_rows(h.journal.path)
         exit_fill = next(row for row in rows if row["event"] == "EXIT_FILL")
         assert json.loads(exit_fill["details"])["price_source"] == "rest_no_exchange_ts"
+    finally:
+        h.close()
+
+# ============================================== entry freshness & cache guards
+@pytest.mark.parametrize(("age_seconds", "usable"), [(4, True), (6, False), (14, False)])
+def test_exchange_stamped_rest_entry_freshness_uses_exact_stale_seconds(
+    age_seconds, usable
+):
+    feed = FakeFeed()
+    client = FakeClient()
+    client.quote_result = _rest_quote(
+        100.0, NOW - timedelta(seconds=age_seconds), exchange_stamp=True
+    )
+    market_data = MarketData(
+        feed,
+        client,
+        FakeLogger(),
+        stale_seconds=5.0,
+        rest_quote_max_latency_seconds=3.0,
+        monotonic=FakeMonotonic(step=0.2),
+        clock=lambda: NOW,
+    )
+
+    snapshot = market_data.get_price(OPTION_SYMBOL, "NFO", now=NOW)
+
+    assert snapshot is not None
+    assert snapshot.source == "rest_exchange_ts"
+    assert snapshot.fresh is usable
+    assert quote_usable_for_entry(snapshot) is usable
+
+
+def test_cached_rest_tick_is_never_a_fresh_ws_tick():
+    feed = FakeFeed()
+    feed.cache.set(
+        Tick(
+            symbol=OPTION_SYMBOL, exchange="NFO", ltp=111.0,
+            timestamp=NOW, received_at=NOW, source="rest",
+        )
+    )
+    client = FakeClient()
+    client.quote_result = _rest_quote(99.0, NOW - timedelta(seconds=1))
+    market_data = MarketData(
+        feed,
+        client,
+        FakeLogger(),
+        stale_seconds=5.0,
+        monotonic=FakeMonotonic(step=0.2),
+        clock=lambda: NOW,
+    )
+
+    snapshot = market_data.get_price(OPTION_SYMBOL, "NFO", now=NOW)
+
+    assert len(client.quotes_calls) == 1  # the cached REST tick did not short-circuit
+    assert snapshot is not None
+    assert snapshot.source == "rest_exchange_ts"
+    assert snapshot.ltp == 99.0
+
+
+def test_cached_rest_tick_does_not_enter_bad_tick_histories(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        for symbol, exchange in (
+            ("NIFTY05JAN26FUT", "NFO"),
+            ("NIFTY", "NSE_INDEX"),
+            (OPTION_SYMBOL, "NFO"),
+        ):
+            h.feed.cache.set(
+                Tick(
+                    symbol=symbol, exchange=exchange, ltp=20000.0,
+                    timestamp=NOW, received_at=NOW, source="rest",
+                )
+            )
+        h.app._option_tick_history[OPTION_SYMBOL] = deque(maxlen=10)
+
+        h.app._record_market_ticks()
+
+        assert len(h.app._fut_tick_history) == 0
+        assert len(h.app._spot_tick_history) == 0
+        assert len(h.app._option_tick_history[OPTION_SYMBOL]) == 0
+
+        for symbol, exchange in (
+            ("NIFTY05JAN26FUT", "NFO"),
+            ("NIFTY", "NSE_INDEX"),
+            (OPTION_SYMBOL, "NFO"),
+        ):
+            h.feed.cache.set(
+                Tick(
+                    symbol=symbol, exchange=exchange, ltp=20000.0,
+                    timestamp=NOW, received_at=NOW, source="ws",
+                )
+            )
+        h.app._record_market_ticks()
+
+        assert len(h.app._fut_tick_history) == 1
+        assert len(h.app._spot_tick_history) == 1
+        assert len(h.app._option_tick_history[OPTION_SYMBOL]) == 1
+    finally:
+        h.close()
+
+
+def test_stale_warning_is_throttled_to_once_per_ten_seconds(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        _set_app_position(h, _position())
+        h.feed.cache.set(_ws_tick(100.0, NOW - timedelta(seconds=30)))
+        h.client.quote_result = RuntimeError("REST down")
+
+        def stale_warnings():
+            return [
+                event for event in h.logger.events
+                if "Option quote is stale" in event[2]
+            ]
+
+        h.app._manage_position(NOW, h.day)
+        for offset in range(1, 6):
+            h.app._manage_position(NOW + timedelta(seconds=offset), h.day)
+        assert len(stale_warnings()) == 1
+
+        h.app._manage_position(NOW + timedelta(seconds=11), h.day)
+        assert len(stale_warnings()) == 2
+        assert h.execution.exit_calls == []
     finally:
         h.close()

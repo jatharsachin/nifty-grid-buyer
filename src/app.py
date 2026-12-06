@@ -152,6 +152,7 @@ class NiftyGridBuyerApp:
         self._last_option_ltp: float | None = None
         self._last_rest_quote_at: datetime | None = None
         self._last_rest_source_log_at: datetime | None = None
+        self._last_stale_warning_at: dict[str, datetime] = {}
         self._last_price_source = ""
         self._monotonic = time.monotonic
         self._cooldown_until: datetime | None = None
@@ -953,12 +954,19 @@ class NiftyGridBuyerApp:
                     set_kill_switch=False,
                 )
             else:
-                self.logger.warning(
-                    "RISK",
-                    "Option quote is stale and no fresh REST fallback is available; "
-                    "risk checks will retry in one second",
-                    symbol=self._position.symbol,
-                )
+                symbol = self._position.symbol
+                last_warning = self._last_stale_warning_at.get(symbol)
+                if (
+                    last_warning is None
+                    or (now - last_warning).total_seconds() >= 10.0
+                ):
+                    self._last_stale_warning_at[symbol] = now
+                    self.logger.warning(
+                        "RISK",
+                        "Option quote is stale and no fresh REST fallback is available; "
+                        "risk checks will retry in one second",
+                        symbol=symbol,
+                    )
             return
         self._last_option_ltp = ltp
 
@@ -1571,17 +1579,19 @@ class NiftyGridBuyerApp:
     def _record_market_ticks(self) -> None:
         if self._contract is None:
             return
+        # Only WebSocket ticks feed the 5s/10s bad-tick histories. A REST quote
+        # cached by MarketData must never be mistaken for a live WS tick.
         tick = self.feed.cache.get(self._contract.future.symbol, "NFO")
-        if tick is not None:
+        if tick is not None and tick.source == "ws":
             self._append_tick(self._fut_tick_history, tick.timestamp, tick.ltp)
         tick = self.feed.cache.get(
             self._contract.spot_symbol, self._contract.spot_exchange
         )
-        if tick is not None:
+        if tick is not None and tick.source == "ws":
             self._append_tick(self._spot_tick_history, tick.timestamp, tick.ltp)
         for symbol, history in list(self._option_tick_history.items()):
             tick = self.feed.cache.get(symbol, "NFO")
-            if tick is not None:
+            if tick is not None and tick.source == "ws":
                 self._append_tick(history, tick.timestamp, tick.ltp)
 
     @staticmethod

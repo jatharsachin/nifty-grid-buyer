@@ -813,7 +813,7 @@ Structured logs are JSONL with safe event/category/message fields and sanitised 
 ### 9.6 Feed reconnect and REST fallback
 
 - The primary price feed is the official SDK WebSocket subscription. The supervisor reconnects with exponential backoff from 2 seconds to 60 seconds, re-authenticates and re-subscribes all active instruments.
-- Ticks are cached with exchange timestamps and receipt timestamps. Stale ticks fail the quote-freshness gate.
+- Ticks are cached with exchange timestamps and receipt timestamps. Stale ticks fail the quote-freshness gate. A REST quote cached by the market-data layer is never treated as a WebSocket tick by any freshness, bad-tick or status reader.
 - If the WebSocket is missing or stale, the market-data layer may fetch a REST `quotes` fallback for the current evaluation.
 - Exits never depend on the WebSocket alone; the REST fallback must be available for risk-reducing exits.
 - With an open position, a fresh WebSocket option tick is used directly. A stale or missing WebSocket tick triggers a REST `quotes` fallback at most once per second.

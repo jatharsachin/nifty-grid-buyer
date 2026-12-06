@@ -315,9 +315,9 @@ class MarketData:
         if quote is not None and quote.ltp > 0:
             if getattr(quote, "timestamp_is_exchange", False):
                 source = "rest_exchange_ts"
-                fresh = is_fresh(
-                    quote.timestamp, moment, max(self.stale_seconds, 15.0)
-                )
+                # Same rule as the exit risk path: an exchange-stamped REST
+                # quote must be fresh within STALE_TICK_SECONDS exactly.
+                fresh = is_fresh(quote.timestamp, moment, self.stale_seconds)
             else:
                 # No exchange timestamp: the bounded call latency is the
                 # freshness reference.  Same rule as the exit risk path.
