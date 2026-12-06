@@ -908,3 +908,33 @@ The implementation is complete only when:
 4. the full offline suite passes with `python -m pytest -q`;
 5. no test or runtime path requires a live broker, network access or a real API key;
 6. journal and log assertions confirm that no API key is written.
+
+---
+
+## 11. Offline Backtest, Recorder and Replay
+
+The backtest tooling is a separate package, `src/backtest/`. It never imports `src/execution.py`, never calls an order-mutating SDK method, and never reads or writes `runtime/state_*.db`, `runtime/journal_*.csv` or existing logs. All of its output lives under `runtime/backtest/` and `runtime/recordings/`, in new files only; an existing data file is never overwritten.
+
+### 11.1 Historical downloader
+
+`python -m src.backtest.download --from YYYY-MM-DD --to YYYY-MM-DD` uses the existing `OpenAlgoClient` wrapper and the official keyword-only `history` method to cache 1-minute candles under `runtime/backtest/data/<date>/` for the then current-month NIFTY FUT, INDIAVIX, NIFTY spot and, best effort, the ATM and 1-ITM CE/PE options of the then-nearest expiry. Expired option history that the broker no longer serves is recorded as `option_history_unavailable` for that date and never fails the run. Requests are per date, retried with exponential backoff, and dates that already have a coverage file are skipped. A coverage report is printed at the end.
+
+### 11.2 Backtest engine
+
+`python -m src.backtest.run --from --to` replays each cached date minute by minute with an Asia/Kolkata clock and feeds the **same** pure modules as live: `vwap`, `vix_filter`, `strike_selector`, `oi_tracker`, `entry_engine`, `risk_manager` and `greeks`.
+
+- Option premium: real option 1-minute candles when cached (close = LTP), otherwise a Black-76 synthetic premium using FUT as forward, the actual expiry and `IV = INDIAVIX / 100` at that minute. Each trade is tagged `premium_source = "real"` or `"synthetic"`.
+- Without historical OI, the PCR and writer-trap points are false. The IV point uses the same IV series as the premium. The spread gate assumes `max(SPREAD_MIN_RS, ltp * SPREAD_PCT)` and the assumption is recorded.
+- Within one minute candle, an SL and a target that could both be hit are resolved with the SL first (conservative).
+- Costs: entry fill `ltp * (1 + LIMIT_BUFFER_PCT)`, exit fill `ltp * (1 - 0.005)`, plus `BACKTEST_COST_PER_ORDER_RS` per order and `BACKTEST_CHARGES_PCT` of turnover. Gross and net are reported.
+- Strategy values come from the same `.env`/`StrategyConfig` as live. Lot size comes from the instrument master when known, else `BACKTEST_LOT_SIZE` with a warning.
+
+### 11.3 Report
+
+A CSV and a Markdown report are written as `runtime/backtest/report_<from>_<to>.csv` and `.md`. The Markdown report starts with the caveat "PCR and writer-trap not tested (no historical OI). Synthetic premiums are estimates." and contains per-trade rows plus the summary (trading days, zero-trade days, setup/breakout/entry counters, win rate, T1-to-T2/T3 conversion, initial-SL rate, average win/loss, net P&L, max drawdown, worst day, longest losing streak, real-vs-synthetic split and the top 5 reject reasons).
+
+### 11.4 Live data recorder and replay
+
+With `RECORD_MARKET_DATA=true` (default), DRY_RUN, ANALYZER and LIVE append CSV files under `runtime/recordings/<date>/` for every FUT, spot, VIX and candidate-option quote (with bid/ask and source), every OI poll snapshot and every IV sample. Recording is best effort: a write failure logs a warning and never affects trading or risk decisions.
+
+`python -m src.backtest.replay --from --to` reloads recorded days and replays them through the same engine and report as the backtest, including the recorded PCR, writer-trap, spread and IV data.

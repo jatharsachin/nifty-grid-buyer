@@ -102,6 +102,10 @@ class StrategyConfig:
     allow_expiry_day_roll: bool = False
     interest_rate: float = 0.0
     rest_quote_max_latency_seconds: float = 3.0
+    record_market_data: bool = True
+    backtest_cost_per_order_rs: float = 25.0
+    backtest_charges_pct: float = 0.001
+    backtest_lot_size: int = 75
     # 3-layer entry engine settings (PCR gate -> confirmation score -> IV/VIX filter).
     pcr_ce_threshold: float = 1.10
     pcr_pe_threshold: float = 0.90
@@ -182,6 +186,16 @@ class StrategyConfig:
         require(_is_finite(self.rest_quote_max_latency_seconds)
                 and 0 < self.rest_quote_max_latency_seconds <= 10,
                 "REST_QUOTE_MAX_LATENCY_SECONDS must be finite, positive and at most 10")
+        require(_is_finite(self.backtest_cost_per_order_rs)
+                and self.backtest_cost_per_order_rs >= 0,
+                "BACKTEST_COST_PER_ORDER_RS must be a non-negative number")
+        require(_is_finite(self.backtest_charges_pct)
+                and 0 <= self.backtest_charges_pct < 1,
+                "BACKTEST_CHARGES_PCT must be between 0 and 1")
+        require(isinstance(self.backtest_lot_size, int)
+                and not isinstance(self.backtest_lot_size, bool)
+                and self.backtest_lot_size >= 1,
+                "BACKTEST_LOT_SIZE must be a positive integer")
         require(_is_finite(self.pcr_ce_threshold) and _is_finite(self.pcr_pe_threshold)
                 and 0 < self.pcr_pe_threshold < self.pcr_ce_threshold,
                 "PCR_PE_THRESHOLD must be greater than 0 and below PCR_CE_THRESHOLD")
@@ -293,6 +307,9 @@ _ENV_NUMBERS = {
     "GREEKS_POLL_SECONDS": ("greeks_poll_seconds", int),    "ENTRY_RETRY_COOLDOWN_SECONDS": ("entry_retry_cooldown_seconds", int),
     "INTEREST_RATE": ("interest_rate", float),
     "REST_QUOTE_MAX_LATENCY_SECONDS": ("rest_quote_max_latency_seconds", float),
+    "BACKTEST_COST_PER_ORDER_RS": ("backtest_cost_per_order_rs", float),
+    "BACKTEST_CHARGES_PCT": ("backtest_charges_pct", float),
+    "BACKTEST_LOT_SIZE": ("backtest_lot_size", int),
     "PCR_CE_THRESHOLD": ("pcr_ce_threshold", float),
     "PCR_PE_THRESHOLD": ("pcr_pe_threshold", float),
     "NORMAL_REQUIRED_CONFIRMATION_SCORE": ("normal_required_confirmation_score", int),
@@ -309,6 +326,7 @@ _ENV_BOOLS = {
     "ENABLE_VIX_HALF_SIZE": "enable_vix_half_size",
     "SKIP_EXPIRY_DAY": "skip_expiry_day",
     "ALLOW_EXPIRY_DAY_ROLL": "allow_expiry_day_roll",
+    "RECORD_MARKET_DATA": "record_market_data",
 }
 _ENV_TIMES = {
     "DATA_START": "data_start",

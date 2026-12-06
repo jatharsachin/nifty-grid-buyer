@@ -95,6 +95,10 @@ def test_default_times_and_capital_are_safe(tmp_path):
     assert default.vwap_slope_observations == 2
     assert default.fallback_freeze_qty_nifty == 1800
     assert default.rest_quote_max_latency_seconds == 3.0
+    assert default.record_market_data is True
+    assert default.backtest_cost_per_order_rs == 25.0
+    assert default.backtest_charges_pct == 0.001
+    assert default.backtest_lot_size == 75
     assert config.env.db_path.name == "state.db"
 
 

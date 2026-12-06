@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
 from typing import Any
 
+from .backtest.recorder import MarketDataRecorder
 from .config import AppConfig, IST, RunMode, ensure_ist, now_ist, safe_config_summary
 from .entry_engine import (
     EntryAccount,
@@ -191,6 +192,14 @@ class NiftyGridBuyerApp:
         self._iv_counters: dict[str, int] = {key: 0 for key in IV_COUNTER_KEYS}
         self._last_iv_counters: dict[str, int] = {key: 0 for key in IV_COUNTER_KEYS}
         self._last_iv_warning_at: dict[str, datetime] = {}
+        self._recorder = (
+            MarketDataRecorder(
+                self.env.project_root / "runtime" / "recordings",
+                logger=self.logger,
+            )
+            if self.settings.record_market_data
+            else None
+        )
         self._last_signal_key = ""
         self._last_signal_at: datetime | None = None
         self._last_warning_at: datetime | None = None
@@ -1466,6 +1475,11 @@ class NiftyGridBuyerApp:
             atm = calculate_atm_strike(spot.ltp, self._contract.strike_step)
             self._oi.add_snapshot(strikes, atm, now)
             self._oi_at = now
+            self._record(
+                "record_oi",
+                snapshot=self._oi.latest,
+                at=now,
+            )
             self.logger.info(
                 "OI",
                 "Option OI snapshot added",
@@ -1516,6 +1530,15 @@ class NiftyGridBuyerApp:
                 caution_pct=self.settings.vix_caution_change_pct,
             )
             self._vix_at = now
+            self._record(
+                "record_tick",
+                symbol=self._contract.vix_symbol,
+                exchange=self._contract.vix_exchange,
+                ltp=quote.ltp,
+                timestamp=quote.timestamp,
+                source="rest",
+                kind="vix",
+            )
             self.logger.info(
                 "VIX",
                 "India VIX updated",
@@ -1655,6 +1678,21 @@ class NiftyGridBuyerApp:
                 option_vwap=self._option_session_vwap(leg.symbol, now),
                 ltp_move_10s_pct=self._option_move_10s(leg.symbol, ltp, now),
             )
+            self._record(
+                "record_tick",
+                symbol=leg.symbol,
+                exchange="NFO",
+                ltp=float(ltp),
+                timestamp=now,
+                bid=float(bid) if bid > 0 else None,
+                ask=float(ask) if ask > 0 else None,
+                source="chain",
+                kind="option",
+                strike=float(strike),
+                option_type=option_type,
+            )
+            if iv is not None:
+                self._record("record_iv", symbol=leg.symbol, iv=float(iv), at=now)
         if result:
             try:
                 self.feed.subscribe(
@@ -1695,19 +1733,50 @@ class NiftyGridBuyerApp:
         self._append_tick(history, now, ltp)
         return self._pct_move(history, now, 10.0)
 
+    def _record(self, method_name: str, **kwargs: Any) -> None:
+        """Best-effort recording: failures never affect trading or risk."""
+
+        recorder = getattr(self, "_recorder", None)
+        if recorder is None:
+            return
+        try:
+            getattr(recorder, method_name)(**kwargs)
+        except Exception:  # noqa: BLE001 - recording is never allowed to raise.
+            pass
+
     def _record_market_ticks(self) -> None:
         if self._contract is None:
             return
         # Only WebSocket ticks feed the 5s/10s bad-tick histories. A REST quote
         # cached by MarketData must never be mistaken for a live WS tick.
         tick = self.feed.cache.get(self._contract.future.symbol, "NFO")
-        if tick is not None and tick.source == "ws":
-            self._append_tick(self._fut_tick_history, tick.timestamp, tick.ltp)
+        if tick is not None:
+            self._record(
+                "record_tick",
+                symbol=tick.symbol,
+                exchange=tick.exchange,
+                ltp=tick.ltp,
+                timestamp=tick.timestamp,
+                source=tick.source,
+                kind="fut",
+            )
+            if tick.source == "ws":
+                self._append_tick(self._fut_tick_history, tick.timestamp, tick.ltp)
         tick = self.feed.cache.get(
             self._contract.spot_symbol, self._contract.spot_exchange
         )
-        if tick is not None and tick.source == "ws":
-            self._append_tick(self._spot_tick_history, tick.timestamp, tick.ltp)
+        if tick is not None:
+            self._record(
+                "record_tick",
+                symbol=tick.symbol,
+                exchange=tick.exchange,
+                ltp=tick.ltp,
+                timestamp=tick.timestamp,
+                source=tick.source,
+                kind="spot",
+            )
+            if tick.source == "ws":
+                self._append_tick(self._spot_tick_history, tick.timestamp, tick.ltp)
         for symbol, history in list(self._option_tick_history.items()):
             tick = self.feed.cache.get(symbol, "NFO")
             if tick is not None and tick.source == "ws":
