@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from src.config import AppConfig, EnvConfig, RunMode, StrategyConfig
@@ -200,3 +201,59 @@ def test_order_mutating_call_is_never_retried_after_rate_limit():
 
     assert sleeps == []
     assert calls["count"] == 1
+
+# ------------------------------------------------- SDK response shapes
+_ROWS = [{"symbol": "NIFTY05JAN26FUT", "lotsize": 75}]
+_FRAME = pd.DataFrame(_ROWS)
+_CSV = "symbol,lotsize\nNIFTY05JAN26FUT,75\n"
+
+
+def _instruments(result):
+    return _client(FakeApi(instruments=lambda **kwargs: result)).instruments("NFO")
+
+
+def _history(result):
+    client = _client(FakeApi(history=lambda **kwargs: result))
+    return client.history("NIFTY05JAN26FUT", "NFO", "1m", "2026-01-05", "2026-01-05")
+
+
+@pytest.mark.parametrize("result", [_FRAME, _ROWS, {"status": "success", "data": _ROWS}, _CSV])
+def test_instruments_returns_a_dataframe_for_every_shape(result):
+    frame = _instruments(result)
+    assert isinstance(frame, pd.DataFrame)
+    assert list(frame["symbol"]) == ["NIFTY05JAN26FUT"]
+    assert int(frame["lotsize"].iloc[0]) == 75
+
+
+@pytest.mark.parametrize("result", [_FRAME, _ROWS, {"status": "success", "data": _ROWS}, _CSV])
+def test_history_returns_a_dataframe_for_every_shape(result):
+    frame = _history(result)
+    assert isinstance(frame, pd.DataFrame)
+    assert list(frame["symbol"]) == ["NIFTY05JAN26FUT"]
+
+
+def test_instruments_error_dict_raises_with_safe_information_only():
+    with pytest.raises(OpenAlgoError) as excinfo:
+        _instruments(
+            {"status": "error", "message": "Invalid API key", "error_type": "auth"}
+        )
+    message = str(excinfo.value)
+    assert "Invalid API key" in message
+    assert "test-secret-key" not in message
+
+
+def test_instruments_none_and_empty_raise():
+    with pytest.raises(OpenAlgoError):
+        _instruments(None)
+    with pytest.raises(OpenAlgoError):
+        _instruments(pd.DataFrame())
+
+
+def test_history_error_dict_raises():
+    with pytest.raises(OpenAlgoError):
+        _history({"status": "error", "message": "No data", "error_type": "no_data"})
+
+
+def test_history_none_raises():
+    with pytest.raises(OpenAlgoError):
+        _history(None)

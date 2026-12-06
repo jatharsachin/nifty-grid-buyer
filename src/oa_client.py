@@ -65,6 +65,9 @@ _ORDER_MUTATING_METHODS = {
 
 _RATE_LIMIT_RETRIES = 3
 
+# SDK methods whose successful payload is a pandas DataFrame.
+_FRAME_METHODS = {"history", "instruments"}
+
 
 def _is_rate_limit(message: str) -> bool:
     text = str(message).lower()
@@ -338,7 +341,7 @@ class OpenAlgoClient:
     ) -> Any:
         start = _date_text(start_date)
         end = _date_text(end_date)
-        result = self._call(
+        payload = self._call(
             "history",
             symbol=symbol,
             exchange=exchange,
@@ -347,16 +350,10 @@ class OpenAlgoClient:
             end_date=end,
             source=source,
         )
-        if isinstance(result, Mapping):
-            raise OpenAlgoError(
-                f"History error for {symbol}: {result.get('message', 'unknown error')}"
-            )
-        try:
-            if result is None or getattr(result, "empty", False):
-                raise OpenAlgoError(f"History returned no candles for {symbol}")
-        except AttributeError as exc:
-            raise OpenAlgoError("History response was not a DataFrame") from exc
-        return result
+        frame = _to_frame(payload, api_key=self._api_key, what="History")
+        if getattr(frame, "empty", True):
+            raise OpenAlgoError(f"History returned no candles for {symbol}")
+        return frame
 
     def expiry(self, symbol: str, exchange: str, instrumenttype: str) -> list[date]:
         payload = self._call(
@@ -378,12 +375,13 @@ class OpenAlgoClient:
         return sorted(set(result))
 
     def instruments(self, exchange: str = "NFO") -> Any:
-        result = self._call("instruments", exchange=exchange)
-        if isinstance(result, Mapping):
-            raise OpenAlgoError(
-                f"Instruments error: {result.get('message', 'unknown error')}"
-            )
-        return result
+        """Instrument master as a pandas DataFrame, whatever the SDK returns."""
+
+        payload = self._call("instruments", exchange=exchange)
+        frame = _to_frame(payload, api_key=self._api_key, what="Instruments")
+        if getattr(frame, "empty", True):
+            raise OpenAlgoError(f"Instruments response was empty for {exchange}")
+        return frame
 
     def search(self, query: str, exchange: str | None = None) -> list[dict[str, Any]]:
         kwargs: dict[str, Any] = {"query": query}
@@ -633,9 +631,15 @@ class OpenAlgoClient:
                 raise OpenAlgoError(f"{method_name} failed: {message}") from exc
             elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
             if not isinstance(response, Mapping):
-                # history returns a DataFrame on success; keep it for the caller.
-                if method_name == "history":
-                    self.logger.info("OA", "history returned a DataFrame", elapsed_ms=elapsed_ms)
+                # history and instruments return a DataFrame on success; the
+                # caller normalises every accepted shape.
+                if method_name in _FRAME_METHODS:
+                    self.logger.info(
+                        "OA",
+                        f"{method_name} returned a non-dict payload",
+                        method=method_name,
+                        elapsed_ms=elapsed_ms,
+                    )
                     return response  # type: ignore[return-value]
                 raise OpenAlgoError(f"{method_name} returned an unexpected response type")
             status = str(response.get("status", "")).lower()
@@ -678,6 +682,42 @@ class OpenAlgoClient:
 
 
 # ---------------------------------------------------------------- parsers
+def _to_frame(payload: Any, *, api_key: str, what: str) -> Any:
+    """Normalise every documented SDK shape into a pandas DataFrame."""
+
+    import io
+
+    import pandas as pd
+
+    if isinstance(payload, pd.DataFrame):
+        return payload
+    if isinstance(payload, list):
+        return pd.DataFrame(payload)
+    if isinstance(payload, Mapping):
+        status = str(payload.get("status", "")).lower()
+        data = payload.get("data")
+        if status == "success" and isinstance(data, list):
+            return pd.DataFrame(data)
+        keys = ", ".join(sorted(str(key) for key in payload.keys()))
+        message = sanitize_text(
+            payload.get("message", "no data"), (api_key,)
+        )
+        raise OpenAlgoError(f"{what} error: {message} (response keys: {keys})")
+    if isinstance(payload, str):
+        text = payload.strip()
+        if not text:
+            raise OpenAlgoError(f"{what} response was empty")
+        try:
+            return pd.read_csv(io.StringIO(text))
+        except Exception as exc:  # noqa: BLE001 - malformed CSV is a data error.
+            raise OpenAlgoError(f"{what} CSV could not be parsed: {exc}") from exc
+    if payload is None:
+        raise OpenAlgoError(f"{what} response was empty")
+    raise OpenAlgoError(
+        f"{what} returned an unexpected response type: {type(payload).__name__}"
+    )
+
+
 def _quote(payload: Mapping[str, Any], *, symbol: str, exchange: str) -> Quote:
     data = _data_mapping(payload)
     nested = data.get("ohlc")
