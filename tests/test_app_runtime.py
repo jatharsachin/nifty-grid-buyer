@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import csv
+import json
 from datetime import date, timedelta
 
-from src.app import MarketContract, NiftyGridBuyerApp
+from src.app import MarketContract, NiftyGridBuyerApp, quote_usable_for_entry
 from src.config import AppConfig, EnvConfig, IST, RunMode
 from src.entry_engine import EntryDecision
-from src.feed import Tick
+from src.feed import MarketData, PriceSnapshot, Tick
 from src.instruments import ExpiryChoice, InstrumentSpec
 from src.journal import Journal
 from src.models import EntryExecution, ExitExecution, PositionSnapshot, TradePosition
@@ -45,6 +46,9 @@ class FakeCache:
 
     def get(self, symbol: str, exchange: str) -> Tick | None:
         return self.ticks.get((exchange.upper(), symbol.upper()))
+
+    def update(self, tick: Tick) -> None:
+        self.ticks[(tick.exchange.upper(), tick.symbol.upper())] = tick
 
     def set(self, tick: Tick) -> None:
         self.ticks[(tick.exchange.upper(), tick.symbol.upper())] = tick
@@ -185,6 +189,7 @@ class Harness:
             run_id="run-1",
         )
         self.app._contract = _contract(is_expiry=is_expiry)
+        self.app._monotonic = FakeMonotonic()
         self.app._master = FakeMaster(
             InstrumentSpec(
                 symbol=OPTION_SYMBOL,
@@ -259,6 +264,11 @@ def _journal_events(path) -> list[str]:
         return [row["event"] for row in csv.DictReader(handle)]
 
 
+def _journal_rows(path) -> list[dict]:
+    with path.open(encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
 def _ws_tick(ltp: float, at) -> Tick:
     return Tick(
         symbol=OPTION_SYMBOL,
@@ -283,7 +293,21 @@ def _rest_quote(ltp: float, at, *, exchange_stamp: bool = True) -> Quote:
         volume=100.0,
         timestamp=at,
         timestamp_is_exchange=exchange_stamp,
+        received_at=at,
     )
+
+
+class FakeMonotonic:
+    """Deterministic monotonic clock; the step is the measured call latency."""
+
+    def __init__(self, step: float = 0.1) -> None:
+        self.value = 0.0
+        self.step = step
+
+    def __call__(self) -> float:
+        current = self.value
+        self.value += self.step
+        return current
 
 
 # =========================================================== DEFECT 1: entries
@@ -507,7 +531,7 @@ def test_rest_polling_is_rate_limited_to_once_per_second(tmp_path):
         h.close()
 
 
-def test_rest_fallback_requires_an_exchange_timestamp(tmp_path):
+def test_rest_fallback_without_exchange_timestamp_is_accepted_when_quick(tmp_path):
     h = Harness(tmp_path)
     try:
         _set_app_position(h, _position())
@@ -516,8 +540,54 @@ def test_rest_fallback_requires_an_exchange_timestamp(tmp_path):
 
         h.app._manage_position(NOW, h.day)
 
+        assert h.app._position.state.t1_done is True
+        assert h.execution.exit_calls and h.execution.exit_calls[0]["stage"] == "T1"
+    finally:
+        h.close()
+
+
+def test_rest_fallback_without_exchange_timestamp_drives_the_stop(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        _set_app_position(h, _position())
+        h.feed.cache.set(_ws_tick(100.0, NOW - timedelta(seconds=30)))
+        h.client.quote_result = _rest_quote(79.0, NOW, exchange_stamp=False)
+
+        h.app._manage_position(NOW, h.day)
+
+        assert h.execution.exit_calls and h.execution.exit_calls[0]["stage"] == "SL"
+        assert h.refetch_day().kill_switch is True
+    finally:
+        h.close()
+
+
+def test_rest_fallback_slower_than_max_latency_is_rejected(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        _set_app_position(h, _position())
+        h.feed.cache.set(_ws_tick(100.0, NOW - timedelta(seconds=30)))
+        h.client.quote_result = _rest_quote(125.0, NOW, exchange_stamp=False)
+        h.app._monotonic = FakeMonotonic(step=5.0)  # > REST_QUOTE_MAX_LATENCY_SECONDS
+
+        h.app._manage_position(NOW, h.day)
+
         assert h.execution.exit_calls == []
         assert h.app._position.state.t1_done is False
+        assert any("latency" in event[2].lower() for event in h.logger.events)
+    finally:
+        h.close()
+
+
+def test_rest_fallback_with_invalid_ltp_is_rejected(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        _set_app_position(h, _position())
+        h.feed.cache.set(_ws_tick(100.0, NOW - timedelta(seconds=30)))
+        for bad in (0.0, -10.0, float("nan"), float("inf")):
+            h.client.quote_result = _rest_quote(bad, NOW, exchange_stamp=False)
+            h.app._last_rest_quote_at = None
+            h.app._manage_position(NOW, h.day)
+            assert h.execution.exit_calls == []
     finally:
         h.close()
 
@@ -619,5 +689,127 @@ def test_initial_stop_runtime_exit_persists_day_kill_switch(tmp_path):
 
         assert h.execution.exit_calls[0]["stage"] == "SL"
         assert h.refetch_day().kill_switch is True
+    finally:
+        h.close()
+
+# ================================================= REST fallback consistency
+def test_timestampless_rest_logs_info_once_per_minute(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        _set_app_position(h, _position())
+        h.feed.cache.set(_ws_tick(100.0, NOW - timedelta(seconds=30)))
+        h.client.quote_result = _rest_quote(100.0, NOW, exchange_stamp=False)
+
+        h.app._manage_position(NOW, h.day)
+        h.app._manage_position(NOW + timedelta(seconds=2), h.day)
+
+        def accepted_logs():
+            return [
+                event for event in h.logger.events
+                if event[0] == "INFO" and "without an exchange timestamp" in event[2]
+            ]
+
+        assert len(accepted_logs()) == 1
+        h.client.quote_result = _rest_quote(
+            100.0, NOW + timedelta(seconds=70), exchange_stamp=False
+        )
+        h.app._manage_position(NOW + timedelta(seconds=70), h.day)
+        assert len(accepted_logs()) == 2
+    finally:
+        h.close()
+
+
+def test_market_data_shares_the_rest_freshness_rule(tmp_path):
+    feed = FakeFeed()
+    client = FakeClient()
+    client.quote_result = _rest_quote(100.0, NOW, exchange_stamp=False)
+    market_data = MarketData(
+        feed,
+        client,
+        FakeLogger(),
+        stale_seconds=5.0,
+        rest_quote_max_latency_seconds=3.0,
+        monotonic=FakeMonotonic(step=0.5),
+        clock=lambda: NOW,
+    )
+
+    snapshot = market_data.get_price(OPTION_SYMBOL, "NFO", now=NOW)
+
+    assert snapshot is not None
+    assert snapshot.fresh is True
+    assert snapshot.source == "rest_no_exchange_ts"
+    assert quote_usable_for_entry(snapshot) is False
+
+
+def test_market_data_rejects_timestampless_rest_quote_over_latency(tmp_path):
+    feed = FakeFeed()
+    client = FakeClient()
+    client.quote_result = _rest_quote(100.0, NOW, exchange_stamp=False)
+    market_data = MarketData(
+        feed,
+        client,
+        FakeLogger(),
+        stale_seconds=5.0,
+        rest_quote_max_latency_seconds=3.0,
+        monotonic=FakeMonotonic(step=5.0),
+        clock=lambda: NOW,
+    )
+
+    snapshot = market_data.get_price(OPTION_SYMBOL, "NFO", now=NOW)
+
+    assert snapshot is not None
+    assert snapshot.fresh is False
+    assert snapshot.source == "rest_no_exchange_ts"
+
+
+def test_entry_feed_gate_accepts_ws_and_exchange_stamped_only():
+    base = dict(
+        symbol=OPTION_SYMBOL, exchange="NFO", ltp=100.0, timestamp=NOW
+    )
+    assert quote_usable_for_entry(PriceSnapshot(**base, source="ws", fresh=True)) is True
+    assert (
+        quote_usable_for_entry(
+            PriceSnapshot(**base, source="rest_exchange_ts", fresh=True)
+        )
+        is True
+    )
+    assert (
+        quote_usable_for_entry(
+            PriceSnapshot(**base, source="rest_no_exchange_ts", fresh=True)
+        )
+        is False
+    )
+    assert quote_usable_for_entry(PriceSnapshot(**base, source="ws", fresh=False)) is False
+
+
+def test_exit_journal_rows_contain_the_price_source(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        _set_app_position(h, _position())
+        h.feed.cache.set(_ws_tick(79.0, NOW))
+
+        h.app._manage_position(NOW, h.day)
+
+        rows = _journal_rows(h.journal.path)
+        exit_fill = next(row for row in rows if row["event"] == "EXIT_FILL")
+        trade_close = next(row for row in rows if row["event"] == "TRADE_CLOSE")
+        assert json.loads(exit_fill["details"])["price_source"] == "ws"
+        assert json.loads(trade_close["details"])["price_source"] == "ws"
+    finally:
+        h.close()
+
+
+def test_exit_journal_records_timestampless_rest_source(tmp_path):
+    h = Harness(tmp_path)
+    try:
+        _set_app_position(h, _position())
+        h.feed.cache.set(_ws_tick(100.0, NOW - timedelta(seconds=30)))
+        h.client.quote_result = _rest_quote(79.0, NOW, exchange_stamp=False)
+
+        h.app._manage_position(NOW, h.day)
+
+        rows = _journal_rows(h.journal.path)
+        exit_fill = next(row for row in rows if row["event"] == "EXIT_FILL")
+        assert json.loads(exit_fill["details"])["price_source"] == "rest_no_exchange_ts"
     finally:
         h.close()

@@ -92,6 +92,7 @@ def test_default_times_and_capital_are_safe(tmp_path):
     assert default.vix_caution_change_pct == -3.0
     assert default.setup_validity_minutes == 5
     assert default.fallback_freeze_qty_nifty == 1800
+    assert default.rest_quote_max_latency_seconds == 3.0
     assert config.env.db_path.name == "state.db"
 
 
@@ -167,6 +168,9 @@ def test_missing_required_values_are_rejected(tmp_path):
         ("SETUP_VALIDITY_MINUTES", "31", "SETUP_VALIDITY_MINUTES"),
         ("GREEKS_POLL_SECONDS", "9", "GREEKS_POLL_SECONDS below 10"),
         ("FALLBACK_FREEZE_QTY_NIFTY", "0", "FALLBACK_FREEZE_QTY_NIFTY"),
+        ("REST_QUOTE_MAX_LATENCY_SECONDS", "0", "REST_QUOTE_MAX_LATENCY_SECONDS"),
+        ("REST_QUOTE_MAX_LATENCY_SECONDS", "-1", "REST_QUOTE_MAX_LATENCY_SECONDS"),
+        ("REST_QUOTE_MAX_LATENCY_SECONDS", "10.5", "REST_QUOTE_MAX_LATENCY_SECONDS"),
     ],
 )
 def test_invalid_values_are_rejected(tmp_path, field, value, match):

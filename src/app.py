@@ -85,6 +85,18 @@ def expiry_status_line(is_expiry_day: bool, trades_today: int, limit: int) -> st
     return f"EXPIRY | TRADES {trades_today}/{limit}"
 
 
+def quote_usable_for_entry(snapshot: Any) -> bool:
+    """Entry ``feed_fresh``: a genuinely fresh WS or exchange-stamped quote.
+
+    A timestamp-less REST quote is accepted only for risk-reducing exit
+    evaluation, never for opening a new entry.
+    """
+
+    if snapshot is None or not getattr(snapshot, "fresh", False):
+        return False
+    return str(getattr(snapshot, "source", "")) != "rest_no_exchange_ts"
+
+
 class NiftyGridBuyerApp:
     def __init__(
         self,
@@ -139,6 +151,9 @@ class NiftyGridBuyerApp:
         self._last_vix_poll = 0.0
         self._last_option_ltp: float | None = None
         self._last_rest_quote_at: datetime | None = None
+        self._last_rest_source_log_at: datetime | None = None
+        self._last_price_source = ""
+        self._monotonic = time.monotonic
         self._cooldown_until: datetime | None = None
         self._freeze_cache: dict[str, int] = {}
         self._freeze_fallback_warned = False
@@ -608,7 +623,10 @@ class NiftyGridBuyerApp:
             strike_step=self._contract.strike_step,
             candidates=candidates,
             is_expiry_day=self._contract.expiry_choice.is_expiry_day,
-            feed_ok=bool(future_snapshot.fresh and spot_snapshot.fresh),
+            feed_ok=bool(
+                quote_usable_for_entry(future_snapshot)
+                and quote_usable_for_entry(spot_snapshot)
+            ),
             vix=self._fresh_vix(now),
             oi=self._oi,
             available_funds=funds,
@@ -921,7 +939,8 @@ class NiftyGridBuyerApp:
         if self._position is None:
             return
         local_time = now.astimezone(IST).timetz()
-        ltp = self._fresh_option_price(now)
+        ltp, source = self._fresh_option_price(now)
+        self._last_price_source = source
         if ltp is None:
             if local_time >= self.settings.squareoff:
                 # No trustworthy quote: flatten with a MARKET exit anyway.
@@ -955,31 +974,38 @@ class NiftyGridBuyerApp:
             return
         self._apply_risk_actions(planned, actions, ltp, day, now)
 
-    def _fresh_option_price(self, now: datetime) -> float | None:
+    def _fresh_option_price(self, now: datetime) -> tuple[float | None, str]:
         """Fresh WebSocket quote first, then a strictly validated REST fallback."""
 
         if self._position is None:
-            return None
+            return None, ""
         symbol = self._position.symbol
         exchange = self._position.exchange
         tick = self.feed.cache.get(symbol, exchange) if self.feed is not None else None
-        if tick is not None and is_fresh(
-            tick.timestamp, now, self.settings.stale_tick_seconds
+        if (
+            tick is not None
+            and tick.source == "ws"
+            and is_fresh(tick.timestamp, now, self.settings.stale_tick_seconds)
         ):
-            return float(tick.ltp)
+            return float(tick.ltp), "ws"
         return self._rest_option_quote(now)
 
-    def _rest_option_quote(self, now: datetime) -> float | None:
-        """One REST quotes call per second, accepted only when genuinely fresh."""
+    def _rest_option_quote(self, now: datetime) -> tuple[float | None, str]:
+        """One REST quotes call per second, accepted only when genuinely fresh.
+
+        OpenAlgo's documented ``quotes`` payload has no timestamp, so the
+        bounded call latency is the freshness reference in that case.
+        """
 
         if self._position is None:
-            return None
+            return None, ""
         if (
             self._last_rest_quote_at is not None
             and (now - self._last_rest_quote_at).total_seconds() < 1.0
         ):
-            return None
+            return None, ""
         self._last_rest_quote_at = now
+        started = self._monotonic()
         try:
             quote = self.client.quotes(
                 self._position.symbol, self._position.exchange
@@ -991,27 +1017,51 @@ class NiftyGridBuyerApp:
                 symbol=self._position.symbol,
                 error=str(exc),
             )
-            return None
+            return None, ""
+        latency = max(0.0, self._monotonic() - started)
+        max_latency = float(self.settings.rest_quote_max_latency_seconds)
         ltp = float(getattr(quote, "ltp", 0) or 0)
         if not math.isfinite(ltp) or ltp <= 0:
             self.logger.warning(
                 "RISK", "REST option quote has no positive finite LTP; rejected"
             )
-            return None
-        timestamp = getattr(quote, "timestamp", None)
-        if not getattr(quote, "timestamp_is_exchange", False) or timestamp is None:
-            self.logger.warning(
-                "RISK", "REST option quote has no exchange timestamp; rejected"
-            )
-            return None
-        if not is_fresh(timestamp, now, self.settings.stale_tick_seconds):
+            return None, ""
+        if latency > max_latency:
             self.logger.warning(
                 "RISK",
-                "REST option quote is stale; rejected instead of substituting it",
-                timestamp=timestamp.isoformat(),
+                "REST option quote exceeded the maximum latency; rejected",
+                symbol=self._position.symbol,
+                latency_seconds=latency,
+                limit_seconds=max_latency,
             )
-            return None
-        return ltp
+            return None, ""
+        if getattr(quote, "timestamp_is_exchange", False):
+            timestamp = getattr(quote, "timestamp", None)
+            if timestamp is None or not is_fresh(
+                timestamp, now, self.settings.stale_tick_seconds
+            ):
+                self.logger.warning(
+                    "RISK",
+                    "REST option quote has a stale exchange timestamp; rejected",
+                    symbol=self._position.symbol,
+                    timestamp=timestamp.isoformat() if timestamp else None,
+                )
+                return None, ""
+            return ltp, "rest_exchange_ts"
+        received_at = getattr(quote, "received_at", None) or now
+        if (
+            self._last_rest_source_log_at is None
+            or (now - self._last_rest_source_log_at).total_seconds() >= 60.0
+        ):
+            self._last_rest_source_log_at = now
+            self.logger.info(
+                "RISK",
+                "REST quote accepted without an exchange timestamp",
+                symbol=self._position.symbol,
+                latency_ms=round(latency * 1000.0, 1),
+                received_at=received_at.isoformat(),
+            )
+        return ltp, "rest_no_exchange_ts"
 
     def _apply_risk_actions(
         self,
@@ -1079,6 +1129,7 @@ class NiftyGridBuyerApp:
                     "planned_lots": action.lots,
                     "order_ids": result.order_ids,
                     "simulated": result.simulated,
+                    "price_source": self._last_price_source,
                 },
             )
             if result.safe_mode:
@@ -1148,6 +1199,7 @@ class NiftyGridBuyerApp:
                 "t2_exit_qty": state.t2_exit_qty,
                 "t3_exit_qty": state.t3_exit_qty,
                 "kill_switch": state.kill_switch,
+                "price_source": self._last_price_source,
             },
         )
         self.logger.info(
@@ -1226,7 +1278,11 @@ class NiftyGridBuyerApp:
                 price=fill_price,
                 pnl=(fill_price - state.entry_price) * result.filled_quantity,
                 reason=reason,
-                details={"stage": stage, "order_ids": result.order_ids},
+                details={
+                    "stage": stage,
+                    "order_ids": result.order_ids,
+                    "price_source": self._last_price_source,
+                },
             )
         if result.safe_mode:
             self._set_safe_mode("Forced exit outcome is uncertain")

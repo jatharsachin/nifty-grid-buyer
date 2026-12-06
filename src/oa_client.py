@@ -106,6 +106,9 @@ class Quote:
     # True only when the timestamp came from the exchange payload.  The risk
     # loop must not accept a locally-stamped fallback as a fresh REST quote.
     timestamp_is_exchange: bool = False
+    # IST moment the REST call returned; the freshness reference when the
+    # broker payload carries no exchange timestamp.
+    received_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -689,10 +692,11 @@ def _quote(payload: Mapping[str, Any], *, symbol: str, exchange: str) -> Quote:
     close = _number(data.get("close")) or 0.0
     prev_close = _number(data.get("prev_close")) or _number(data.get("previous_close")) or close
     volume = _number(data.get("volume")) or 0.0
+    received_at = now_ist()
     raw_timestamp = data.get("timestamp")
     parsed_timestamp = timestamp_from_millis(raw_timestamp)
     timestamp_is_exchange = parsed_timestamp is not None
-    timestamp = parsed_timestamp or now_ist()
+    timestamp = parsed_timestamp or received_at
     return Quote(
         symbol=symbol,
         exchange=exchange,
@@ -705,6 +709,7 @@ def _quote(payload: Mapping[str, Any], *, symbol: str, exchange: str) -> Quote:
         volume=volume,
         timestamp=timestamp,
         timestamp_is_exchange=timestamp_is_exchange,
+        received_at=received_at,
     )
 
 

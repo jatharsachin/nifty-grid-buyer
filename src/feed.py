@@ -263,12 +263,16 @@ class MarketData:
         logger: Any,
         *,
         stale_seconds: float = 5.0,
+        rest_quote_max_latency_seconds: float = 3.0,
+        monotonic: Callable[[], float] | None = None,
         clock=now_ist,
     ) -> None:
         self.feed = feed
         self.client = client
         self.logger = logger
         self.stale_seconds = float(stale_seconds)
+        self.rest_quote_max_latency_seconds = float(rest_quote_max_latency_seconds)
+        self._monotonic = monotonic or time.monotonic
         self._clock = clock
 
     def get_price(
@@ -282,7 +286,11 @@ class MarketData:
         moment = now or self._clock()
         if self.feed is not None:
             tick = self.feed.cache.get(symbol, exchange)
-            if tick is not None and is_fresh(tick.timestamp, moment, self.stale_seconds):
+            if (
+                tick is not None
+                and tick.source == "ws"
+                and is_fresh(tick.timestamp, moment, self.stale_seconds)
+            ):
                 return PriceSnapshot(
                     symbol=symbol,
                     exchange=exchange,
@@ -291,6 +299,7 @@ class MarketData:
                     source="ws",
                     fresh=True,
                 )
+        started = self._monotonic()
         try:
             quote = self.client.quotes(symbol, exchange)
         except Exception as exc:
@@ -302,7 +311,18 @@ class MarketData:
                 error=str(exc),
             )
             quote = None
+        latency = max(0.0, self._monotonic() - started)
         if quote is not None and quote.ltp > 0:
+            if getattr(quote, "timestamp_is_exchange", False):
+                source = "rest_exchange_ts"
+                fresh = is_fresh(
+                    quote.timestamp, moment, max(self.stale_seconds, 15.0)
+                )
+            else:
+                # No exchange timestamp: the bounded call latency is the
+                # freshness reference.  Same rule as the exit risk path.
+                source = "rest_no_exchange_ts"
+                fresh = latency <= self.rest_quote_max_latency_seconds
             tick = Tick(
                 symbol=symbol,
                 exchange=exchange,
@@ -318,8 +338,8 @@ class MarketData:
                 exchange=exchange,
                 ltp=quote.ltp,
                 timestamp=quote.timestamp,
-                source="rest",
-                fresh=is_fresh(quote.timestamp, moment, max(self.stale_seconds, 15.0)),
+                source=source,
+                fresh=fresh,
             )
         if allow_stale and self.feed is not None:
             tick = self.feed.cache.get(symbol, exchange)

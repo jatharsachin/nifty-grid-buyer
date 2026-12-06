@@ -43,6 +43,7 @@ def _app(store: StateStore) -> NiftyGridBuyerApp:
     app.today = trade_date()
     app.mode = RunMode.DRY_RUN
     app.logger = FakeLogger()
+    app._last_price_source = ""
     return app
 
 

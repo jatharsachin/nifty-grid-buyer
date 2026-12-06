@@ -100,6 +100,7 @@ class StrategyConfig:
     skip_expiry_day: bool = False
     allow_expiry_day_roll: bool = False
     interest_rate: float = 0.0
+    rest_quote_max_latency_seconds: float = 3.0
     # 3-layer entry engine settings (PCR gate -> confirmation score -> IV/VIX filter).
     pcr_ce_threshold: float = 1.15
     pcr_pe_threshold: float = 0.85
@@ -174,6 +175,9 @@ class StrategyConfig:
         require(self.squareoff <= time(15, 30, tzinfo=IST),
                 "SQUAREOFF must not be after the NSE close (15:30 IST)")
         require(self.interest_rate >= 0, "Interest rate cannot be negative")
+        require(_is_finite(self.rest_quote_max_latency_seconds)
+                and 0 < self.rest_quote_max_latency_seconds <= 10,
+                "REST_QUOTE_MAX_LATENCY_SECONDS must be finite, positive and at most 10")
         require(_is_finite(self.pcr_ce_threshold) and _is_finite(self.pcr_pe_threshold)
                 and 0 < self.pcr_pe_threshold < self.pcr_ce_threshold,
                 "PCR_PE_THRESHOLD must be greater than 0 and below PCR_CE_THRESHOLD")
@@ -277,6 +281,7 @@ _ENV_NUMBERS = {
     "OI_POLL_SECONDS": ("oi_poll_seconds", int),
     "GREEKS_POLL_SECONDS": ("greeks_poll_seconds", int),    "ENTRY_RETRY_COOLDOWN_SECONDS": ("entry_retry_cooldown_seconds", int),
     "INTEREST_RATE": ("interest_rate", float),
+    "REST_QUOTE_MAX_LATENCY_SECONDS": ("rest_quote_max_latency_seconds", float),
     "PCR_CE_THRESHOLD": ("pcr_ce_threshold", float),
     "PCR_PE_THRESHOLD": ("pcr_pe_threshold", float),
     "NORMAL_REQUIRED_CONFIRMATION_SCORE": ("normal_required_confirmation_score", int),

@@ -182,6 +182,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             client,
             logger,
             stale_seconds=config.strategy.stale_tick_seconds,
+            rest_quote_max_latency_seconds=config.strategy.rest_quote_max_latency_seconds,
             clock=now_ist,
         )
         pre_order_check = build_pre_order_check(

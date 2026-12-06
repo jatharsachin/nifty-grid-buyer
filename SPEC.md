@@ -152,13 +152,21 @@ Child orders split for freeze quantity must remain whole-lot multiples and must 
 
 | Data | Cadence / source | Validity rule |
 |---|---|---|
-| NIFTY FUT and NIFTY Spot quotes | WebSocket stream with REST `quotes` fallback | The `feed_fresh` gate passes only when both quotes are fresh within `STALE_TICK_SECONDS` (5 seconds). A REST fallback must carry a current exchange timestamp; otherwise the quote is stale. |
+| NIFTY FUT and NIFTY Spot quotes | WebSocket stream with REST `quotes` fallback | The `feed_fresh` gate passes only when both quotes are fresh within `STALE_TICK_SECONDS` (5 seconds). A REST fallback must carry a current exchange timestamp; otherwise the quote is stale for entry purposes (see below). |
 | Candidate option quote | Option-chain / depth quote and WebSocket stream | The `candidate_quote`, `bid_ask`, `option_bad_tick` and `option_move_bad_tick` gates must pass. A missing or stale candidate quote cannot be selected. |
 | India VIX | `quotes`, refreshed on the Greeks cadence | Current and day-open VIX must be usable; the current assessment must be no older than 90 seconds. A missing or stale assessment produces `vix_regime="UNAVAILABLE"` and fails `vix_available`. |
 | Option-chain OI | `optionchain`, every `OI_POLL_SECONDS` | A valid poll has a timestamp and finite, non-negative CE/PE OI for the tracked strikes. The latest snapshot must be no older than `2 * OI_POLL_SECONDS` (360 seconds by default), inclusive. |
 | Candidate IV | `optiongreeks` or a local Black-76 solve from official quotes and the FUT forward, every `GREEKS_POLL_SECONDS` | Current IV must be valid and positive. The 15-minute average uses only valid samples. At least five valid samples are required before the IV warmup gate can pass. |
 | FUT session VWAP | Recomputed from completed one-minute candles at each evaluation | Must be based on the latest completed candle and no older than 120 seconds. If the VWAP context is older than 120 seconds, the runtime supplies no VWAP and the `futures_vwap` gate fails. |
 | FUT five-minute candles | Completed candles only | At least two closed candles for `warmup_5m_candles`; the last three completed VWAP observations for the slope check. |
+
+OpenAlgo REST `quotes` responses may not carry an exchange timestamp (the documented payload is only open, high, low, ltp, ask, bid, prev_close, volume and oi). For such a quote the call's receipt time is the freshness reference, bounded by `REST_QUOTE_MAX_LATENCY_SECONDS` (default 3.0, measured from just before the call to just after it). Rules:
+
+- an exchange-stamped REST quote is accepted only when its timestamp is fresh within `STALE_TICK_SECONDS`; a stale exchange timestamp is still rejected;
+- a timestamp-less REST quote is accepted for risk evaluation only when the call latency is within `REST_QUOTE_MAX_LATENCY_SECONDS` and the LTP is positive and finite;
+- a timestamp-less REST quote may drive stop loss, targets, daily loss and square-off, but it may never satisfy the entry `feed_fresh` gate for a new entry;
+- the price source (`ws`, `rest_exchange_ts` or `rest_no_exchange_ts`) is recorded on every risk evaluation and included in the exit journal rows;
+- a REST result is never reused from a cache: every accepted fallback comes from a call made in the current evaluation, and at most one call is made per second.
 
 Data warmup hard minimums before the first possible entry:
 
@@ -195,6 +203,7 @@ These defaults are normative. Environment values may override them only with val
 | `SPREAD_PCT` | `0.006` | fraction of option LTP | Percentage spread allowance. |
 | `OI_POLL_SECONDS` | `180` | seconds | Option-chain OI polling interval. |
 | `GREEKS_POLL_SECONDS` | `20` | seconds | Greeks/IV and VIX polling interval. |
+| `REST_QUOTE_MAX_LATENCY_SECONDS` | `3.0` | seconds | Maximum REST quote call latency for a timestamp-less quote to be accepted as the freshness reference. |
 | `SKIP_EXPIRY_DAY` | `false` | boolean | Skip expiry-day entries unless an allowed roll applies. Same-day expiry trading is enabled by default. |
 | `ALLOW_EXPIRY_DAY_ROLL` | `false` | boolean | Permit rolling to the next expiry when the expiry-day rule requires it. |
 | `PCR_CE_THRESHOLD` | `1.15` | ratio | CE PCR confirmation threshold. |
@@ -240,6 +249,7 @@ The application must reject startup configuration when:
 - `SPREAD_MIN_RS < 0`, `SPREAD_PCT < 0` or `STALE_TICK_SECONDS <= 0`;
 - `OI_POLL_SECONDS < 5`, or `GREEKS_POLL_SECONDS < 10` (below 10 risks exceeding the option greeks rate limit);
 - `FALLBACK_FREEZE_QTY_NIFTY` is not a positive integer;
+- `REST_QUOTE_MAX_LATENCY_SECONDS` is not finite, is not positive, or exceeds 10;
 - `ENTRY_RETRY_COOLDOWN_SECONDS < 0` or `INTEREST_RATE < 0`;
 - `PCR_CE_THRESHOLD` or `PCR_PE_THRESHOLD` is non-finite, or `PCR_PE_THRESHOLD <= 0`, or `PCR_PE_THRESHOLD >= PCR_CE_THRESHOLD`;
 - either required confirmation score is outside `1..4`, or the CAUTION score is below the NORMAL score;
