@@ -105,7 +105,7 @@ class StrategyConfig:
     record_market_data: bool = True
     backtest_cost_per_order_rs: float = 25.0
     backtest_charges_pct: float = 0.001
-    backtest_lot_size: int = 75
+    backtest_lot_size: int = 65
     # 3-layer entry engine settings (PCR gate -> confirmation score -> IV/VIX filter).
     pcr_ce_threshold: float = 1.10
     pcr_pe_threshold: float = 0.90

@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 
 import pytest
 
-from src.backtest.engine import BacktestOptions, _manage, _premium, run_backtest
+from src.backtest.engine import (
+    BacktestOptions,
+    _manage,
+    _premium,
+    resolve_lot_size,
+    run_backtest,
+)
 from src.backtest.models import DayData, MinuteBar
 from src.config import IST, StrategyConfig
 from src.risk_manager import PositionState
@@ -178,3 +185,67 @@ def test_expiry_day_uses_the_one_trade_limit():
 
     assert len(result.trades) == 1
     assert result.summary["trading_days"] == 1
+
+# ------------------------------------------------------- lot size & progress
+def test_lot_size_fallback_order():
+    assert resolve_lot_size(
+        date_master_lot=65, current_master_lot=75, fallback=99
+    ) == (65, "instrument_master_date")
+    assert resolve_lot_size(
+        date_master_lot=None, current_master_lot=65, fallback=99
+    ) == (65, "instrument_master_current")
+    assert resolve_lot_size(
+        date_master_lot=None, current_master_lot=None, fallback=65
+    ) == (65, "BACKTEST_LOT_SIZE")
+
+
+def test_lot_size_source_summary_reports_each_source_once():
+    first = _trading_day()  # fixture carries lot_size=75 from the master
+    second = replace(first, trade_date=DAY + timedelta(days=1), lot_size=None)
+
+    result = run_backtest(
+        [first, second],
+        settings(),
+        options=BacktestOptions(current_master_lot_size=65),
+    )
+
+    assert result.summary["lot_size_sources"] == {
+        "instrument_master_date": 1,
+        "instrument_master_current": 1,
+    }
+
+
+def test_default_backtest_lot_size_is_65():
+    assert StrategyConfig().backtest_lot_size == 65
+    assert BacktestOptions().lot_size == 65
+
+
+def test_progress_lines_are_emitted_once_per_date():
+    second = replace(_trading_day(), trade_date=DAY + timedelta(days=1))
+    lines: list[tuple[int, int, date]] = []
+
+    run_backtest(
+        [_trading_day(), second],
+        settings(),
+        progress=lambda index, total, day: lines.append(
+            (index, total, day.trade_date)
+        ),
+    )
+
+    assert lines == [(1, 2, DAY), (2, 2, DAY + timedelta(days=1))]
+
+
+def test_format_progress_line_and_final_timing(tmp_path, capsys):
+    from src.backtest.run import format_progress_line, run_and_report
+
+    run_and_report(
+        [_trading_day()], settings(), start=DAY, end=DAY, output_dir=tmp_path / "reports"
+    )
+    output = capsys.readouterr().out
+    assert output.count("[1/1]") == 1
+    assert "Backtest finished in" in output
+
+    result = run_backtest([_trading_day()], settings())
+    line = format_progress_line(1, 1, result.days[0])
+    assert line.startswith("[1/1] 2026-01-05")
+    assert "setups" in line and "entries" in line and "day P&L" in line

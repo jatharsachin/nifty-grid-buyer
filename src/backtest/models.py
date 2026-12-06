@@ -106,6 +106,7 @@ class DayResult:
     evaluations: int = 0
     has_fut: bool = True
     fut_proxy: str = ""
+    lot_size_source: str = ""
 
     @property
     def net_pnl(self) -> float:

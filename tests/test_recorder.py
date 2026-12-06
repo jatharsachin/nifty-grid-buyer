@@ -8,7 +8,7 @@ from src.backtest.download import download_range
 from src.backtest.models import DayData, MinuteBar
 from src.backtest.recorder import MarketDataRecorder
 from src.backtest.replay import load_recording_day
-from src.backtest.engine import run_backtest
+from src.backtest.engine import BacktestOptions, run_backtest
 from src.config import IST
 from src.instruments import ExpiryChoice, InstrumentSpec
 from tests.helpers import settings
@@ -105,7 +105,11 @@ def test_replay_round_trip_reproduces_the_live_decisions(tmp_path):
     ]
 
     original = run_backtest([day], settings())
-    replayed = run_backtest([loaded], settings())
+    # Recordings carry no lot size; supply the current master value so both
+    # runs use the same contract size and the comparison stays about replay.
+    replayed = run_backtest(
+        [loaded], settings(), options=BacktestOptions(current_master_lot_size=75)
+    )
 
     assert len(original.trades) == len(replayed.trades) == 1
     first, second = original.trades[0], replayed.trades[0]

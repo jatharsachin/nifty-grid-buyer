@@ -927,7 +927,7 @@ The backtest tooling is a separate package, `src/backtest/`. It never imports `s
 - Without historical OI, the PCR and writer-trap points are false. The IV point uses the same IV series as the premium. The spread gate assumes `max(SPREAD_MIN_RS, ltp * SPREAD_PCT)` and the assumption is recorded.
 - Within one minute candle, an SL and a target that could both be hit are resolved with the SL first (conservative).
 - Costs: entry fill `ltp * (1 + LIMIT_BUFFER_PCT)`, exit fill `ltp * (1 - 0.005)`, plus `BACKTEST_COST_PER_ORDER_RS` per order and `BACKTEST_CHARGES_PCT` of turnover. Gross and net are reported.
-- Strategy values come from the same `.env`/`StrategyConfig` as live. Lot size comes from the instrument master when known, else `BACKTEST_LOT_SIZE` with a warning.
+- Strategy values come from the same `.env`/`StrategyConfig` as live. Lot size is resolved per date: the instrument-master lot size for that date's contract first, then the lot size of the currently listed NIFTY options from the instrument master, and only then `BACKTEST_LOT_SIZE` (default 65) with a warning. A summary line reports how many dates used each source. One progress line is printed per trading date processed, followed by the total runtime.
 
 ### 11.3 Report
 

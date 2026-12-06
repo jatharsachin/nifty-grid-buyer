@@ -45,13 +45,31 @@ EXIT_SLIPPAGE_PCT = 0.005
 
 @dataclass
 class BacktestOptions:
-    lot_size: int = 75
+    lot_size: int = 65
     tick_size: float = 0.05
     strike_step: float = 50.0
     cost_per_order: float = 25.0
     charges_pct: float = 0.001
     entry_buffer_pct: float = 0.015
+    # Lot size of the currently listed NIFTY options, when known from the
+    # instrument master. Used only when a date has no lot size of its own.
+    current_master_lot_size: int | None = None
     warn: Callable[[str], None] | None = None
+
+
+def resolve_lot_size(
+    *,
+    date_master_lot: int | None,
+    current_master_lot: int | None,
+    fallback: int,
+) -> tuple[int, str]:
+    """Instrument master first, BACKTEST_LOT_SIZE only as the last resort."""
+
+    if date_master_lot is not None and int(date_master_lot) > 0:
+        return int(date_master_lot), "instrument_master_date"
+    if current_master_lot is not None and int(current_master_lot) > 0:
+        return int(current_master_lot), "instrument_master_current"
+    return int(fallback), "BACKTEST_LOT_SIZE"
 
 
 def run_backtest(
@@ -59,18 +77,27 @@ def run_backtest(
     strategy: StrategyConfig,
     *,
     options: BacktestOptions | None = None,
+    progress: Callable[[int, int, DayResult], None] | None = None,
 ) -> BacktestResult:
     opts = options or BacktestOptions()
+    ordered = sorted(days, key=lambda item: item.trade_date)
+    total = len(ordered)
     day_results: list[DayResult] = []
     trades: list[TradeRecord] = []
     sources: Counter[str] = Counter()
-    for day in sorted(days, key=lambda item: item.trade_date):
+    lot_sources: Counter[str] = Counter()
+    for index, day in enumerate(ordered, start=1):
         result = _run_day(day, strategy, opts)
         day_results.append(result)
         trades.extend(result.trades)
+        if result.has_fut and result.lot_size_source:
+            lot_sources[result.lot_size_source] += 1
         for trade in result.trades:
             sources[trade.premium_source] += 1
+        if progress is not None:
+            progress(index, total, result)
     summary = _summarise(trades, day_results)
+    summary["lot_size_sources"] = dict(lot_sources)
     return BacktestResult(
         trades=trades,
         days=day_results,
@@ -88,8 +115,13 @@ def _run_day(day: DayData, strategy: StrategyConfig, opts: BacktestOptions) -> D
         return result
     expiry = day.option_expiry or (day.trade_date + timedelta(days=2))
     is_expiry_day = expiry == day.trade_date
-    lot_size = int(day.lot_size or opts.lot_size)
-    if day.lot_size is None and opts.warn is not None:
+    lot_size, lot_source = resolve_lot_size(
+        date_master_lot=day.lot_size,
+        current_master_lot=opts.current_master_lot_size,
+        fallback=opts.lot_size,
+    )
+    result.lot_size_source = lot_source
+    if lot_source == "BACKTEST_LOT_SIZE" and opts.warn is not None:
         opts.warn(
             f"lot size unknown for {day.trade_date}; using BACKTEST_LOT_SIZE={lot_size}"
         )
