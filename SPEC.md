@@ -114,8 +114,8 @@ The candidate option has its own session VWAP, computed with the same formula fr
 - Five-minute futures candles are built from completed one-minute futures candles or fetched as completed five-minute candles.
 - The last closed five-minute candle is the signal candle. An in-progress five-minute candle is never used.
 - Five-minute VWAP observations are the cumulative session VWAP at each completed five-minute boundary, anchored to 09:15 IST.
-- The VWAP slope uses the last three completed five-minute observations. Equality in either direction is not a valid slope.
-- The minimum entry warmup is two closed five-minute candles. A core setup additionally needs three completed five-minute VWAP observations; with only two observations the slope check fails and no setup is armed.
+- The VWAP slope uses the last `VWAP_SLOPE_OBSERVATIONS` completed five-minute observations (default 2; allowed 2 or 3). Equality in either direction is not a valid slope.
+- The minimum entry warmup is two closed five-minute candles. A core setup additionally needs `VWAP_SLOPE_OBSERVATIONS` completed five-minute VWAP observations; with fewer observations the slope check fails and no setup is armed.
 
 ### 2.5 Reference data fetched from OpenAlgo
 
@@ -144,7 +144,7 @@ Child orders split for freeze quantity must remain whole-lot multiples and must 
 - Every datetime must be timezone-aware `Asia/Kolkata`.
 - Naive `datetime.now()` is prohibited. Use the injected clock or `now_ist()`.
 - Session boundaries, candle timestamps, setup timestamps, order timestamps and journal timestamps are all IST-aware.
-- The entry window is `10:15:00 <= now <= 13:45:00` IST.
+- The entry window is `10:15:00 <= now <= ENTRY_END` IST with `ENTRY_END` defaulting to `14:00:00`, inclusive at both ends. On an expiry day the window end is `min(ENTRY_END, EXPIRY_DAY_ENTRY_END)`.
 - At or after `14:52:00` IST no entry is allowed and any open position must be flattened by the risk manager.
 - The application must not start a new trading day's state without an IST date change and a fresh reconciliation.
 
@@ -158,7 +158,7 @@ Child orders split for freeze quantity must remain whole-lot multiples and must 
 | Option-chain OI | `optionchain`, every `OI_POLL_SECONDS` | A valid poll has a timestamp and finite, non-negative CE/PE OI for the tracked strikes. The latest snapshot must be no older than `2 * OI_POLL_SECONDS` (360 seconds by default), inclusive. |
 | Candidate IV | `optiongreeks` or a local Black-76 solve from official quotes and the FUT forward, every `GREEKS_POLL_SECONDS` | Current IV must be valid and positive. The 15-minute average uses only valid samples. At least five valid samples are required before the IV warmup gate can pass. |
 | FUT session VWAP | Recomputed from completed one-minute candles at each evaluation | Must be based on the latest completed candle and no older than 120 seconds. If the VWAP context is older than 120 seconds, the runtime supplies no VWAP and the `futures_vwap` gate fails. |
-| FUT five-minute candles | Completed candles only | At least two closed candles for `warmup_5m_candles`; the last three completed VWAP observations for the slope check. |
+| FUT five-minute candles | Completed candles only | At least two closed candles for `warmup_5m_candles`; the last `VWAP_SLOPE_OBSERVATIONS` completed VWAP observations for the slope check. |
 
 OpenAlgo REST `quotes` responses may not carry an exchange timestamp (the documented payload is only open, high, low, ltp, ask, bid, prev_close, volume and oi). For such a quote the call's receipt time is the freshness reference, bounded by `REST_QUOTE_MAX_LATENCY_SECONDS` (default 3.0, measured from just before the call to just after it). Rules:
 
@@ -176,7 +176,7 @@ Data warmup hard minimums before the first possible entry:
 - at least 2 closed five-minute FUT candles (`warmup_5m_candles`);
 - at least 1 positive-volume FUT VWAP candle (`vwap_candles`).
 
-The core-setup slope additionally needs three completed five-minute VWAP observations. With only one or two observations, `vwap_slope` fails and no setup is armed even when the hard warmup gates pass.
+The core-setup slope additionally needs `VWAP_SLOPE_OBSERVATIONS` completed five-minute VWAP observations. With fewer observations, `vwap_slope` fails and no setup is armed even when the hard warmup gates pass.
 
 Missing data is never replaced with zero. Missing, invalid or non-finite values fail the relevant gate and are reported in the decision reasons.
 
@@ -197,7 +197,8 @@ These defaults are normative. Environment values may override them only with val
 | `MIN_OPTION_PRICE` | `50` | INR premium | Inclusive minimum option LTP. |
 | `MAX_OPTION_PRICE` | `190` | INR premium | Inclusive maximum option LTP. |
 | `ENTRY_START` | `10:15` | IST | Inclusive entry window start. |
-| `ENTRY_END` | `13:45` | IST | Inclusive entry window end. |
+| `ENTRY_END` | `14:00` | IST | Inclusive entry window end. |
+| `EXPIRY_DAY_ENTRY_END` | `14:00` | IST | Entry window end on expiry day; the effective end is `min(ENTRY_END, EXPIRY_DAY_ENTRY_END)`. |
 | `SQUAREOFF` | `14:52` | IST | Forced flat time. |
 | `SPREAD_MIN_RS` | `1.0` | INR | Minimum absolute spread allowance. |
 | `SPREAD_PCT` | `0.006` | fraction of option LTP | Percentage spread allowance. |
@@ -206,15 +207,16 @@ These defaults are normative. Environment values may override them only with val
 | `REST_QUOTE_MAX_LATENCY_SECONDS` | `3.0` | seconds | Maximum REST quote call latency for a timestamp-less quote to be accepted as the freshness reference. |
 | `SKIP_EXPIRY_DAY` | `false` | boolean | Skip expiry-day entries unless an allowed roll applies. Same-day expiry trading is enabled by default. |
 | `ALLOW_EXPIRY_DAY_ROLL` | `false` | boolean | Permit rolling to the next expiry when the expiry-day rule requires it. |
-| `PCR_CE_THRESHOLD` | `1.15` | ratio | CE PCR confirmation threshold. |
-| `PCR_PE_THRESHOLD` | `0.85` | ratio | PE PCR confirmation threshold. |
+| `PCR_CE_THRESHOLD` | `1.10` | ratio | CE PCR confirmation threshold. |
+| `PCR_PE_THRESHOLD` | `0.90` | ratio | PE PCR confirmation threshold. |
 | `NORMAL_REQUIRED_CONFIRMATION_SCORE` | `2` | points out of 4 | Required score in NORMAL VIX. |
 | `CAUTION_REQUIRED_CONFIRMATION_SCORE` | `3` | points out of 4 | Required score in CAUTION VIX. |
 | `IV_CONFIRM_RATIO` | `0.95` | ratio | Current IV must be at least 0.95 times the 15-minute average to earn the IV point. |
 | `IV_CRUSH_REJECT_RATIO` | `0.85` | ratio | Current IV below 0.85 times the 15-minute average is a hard reject. |
 | `VIX_HARD_CRUSH_CHANGE_PCT` | `-7.0` | percent | Hard VIX-reject boundary. |
 | `VIX_CAUTION_CHANGE_PCT` | `-3.0` | percent | CAUTION upper boundary for the VIX change. |
-| `SETUP_VALIDITY_MINUTES` | `5` | minutes | Maximum armed-setup lifetime. |
+| `SETUP_VALIDITY_MINUTES` | `10` | minutes | Maximum armed-setup lifetime. |
+| `VWAP_SLOPE_OBSERVATIONS` | `2` | count | Completed five-minute VWAP observations used for the slope check; allowed 2 or 3. |
 | `FALLBACK_FREEZE_QTY_NIFTY` | `1800` | units | Freeze-quantity fallback when OpenAlgo does not provide one; rounded down to a lot-size multiple. |
 
 ### 3.2 Unchanged risk and execution defaults
@@ -256,7 +258,9 @@ The application must reject startup configuration when:
 - `IV_CONFIRM_RATIO` is outside `(0, 1]`;
 - `IV_CRUSH_REJECT_RATIO <= 0` or `IV_CRUSH_REJECT_RATIO >= IV_CONFIRM_RATIO`;
 - `VIX_HARD_CRUSH_CHANGE_PCT < VIX_CAUTION_CHANGE_PCT < 0` is not true;
-- `SETUP_VALIDITY_MINUTES` is outside `1..30`;
+- `SETUP_VALIDITY_MINUTES` is outside `1..15`;
+- `VWAP_SLOPE_OBSERVATIONS` is not `2` or `3`;
+- `EXPIRY_DAY_ENTRY_END` is not after `ENTRY_START` or is not a timezone-aware IST time;
 - `MAX_MODIFY_ATTEMPTS < 1` or `LIMIT_BUFFER_PCT` is outside `(0, 0.25]`.
 
 ### 3.4 Fixed position sizing
@@ -406,6 +410,8 @@ Every evaluation runs three layers in order:
 2. **Layer 2 — core price setup.** Use the last completed five-minute FUT candle, session FUT VWAP and the candidate option VWAP to arm a mutable `ArmedSetup`. Arming never places an order.
 3. **Layer 3 — breakout trigger and confirmation score.** A later evaluation must observe the live breakout, the still-valid VWAP conditions and the required confirmation score before an entry is allowed.
 
+The frequency settings `SETUP_VALIDITY_MINUTES`, `VWAP_SLOPE_OBSERVATIONS`, `ENTRY_END`, `EXPIRY_DAY_ENTRY_END`, `PCR_CE_THRESHOLD` and `PCR_PE_THRESHOLD` do not relax entry quality: the strict breakout cross, the anti-chase rule, the candle-versus-VWAP rule, the option-versus-VWAP rule, the required scores (`NORMAL` 2/4, `CAUTION` 3/4) and every hard gate are unchanged.
+
 Global invariants:
 
 - One active setup at a time.
@@ -428,7 +434,7 @@ All gates are evaluated and recorded in `hard_gate_results` in the order below. 
 | `max_trades` | Always | `trades_today < effective_max_trades(is_expiry_day)`. See Section 6.6. |
 | `max_loss_trades` | Always | `loss_trades < MAX_LOSS_TRADES`. |
 | `daily_loss_limit` | Always | `realized_pnl_today > -DAILY_MAX_LOSS_RS`. At or below the limit, fail. Open-position MTM is handled by the risk manager, not this entry gate. |
-| `entry_window` | Always | `10:15:00 <= now <= 13:45:00` IST, inclusive at both ends. |
+| `entry_window` | Always | `10:15:00 <= now <= ENTRY_END` IST (default `14:00`), inclusive at both ends; on expiry day the end is `min(ENTRY_END, EXPIRY_DAY_ENTRY_END)`. |
 | `squareoff_time` | Always | `now < 14:52:00` IST. |
 | `expiry_day` | Always | `expiry_skipped == false` **and** not (`is_expiry_day == true` and `SKIP_EXPIRY_DAY == true`). The runtime sets `expiry_skipped` when the selected expiry is today and the skip rule applies without an allowed roll. |
 | `expiry_roll` | Always | `expiry_rolled == false` **or** `ALLOW_EXPIRY_DAY_ROLL == true`. |
@@ -490,16 +496,16 @@ The core setup uses the last completed five-minute FUT candle and the session FU
 For CE:
 
 - the last closed five-minute FUT candle closes **above** session FUT VWAP;
-- FUT VWAP slope is rising across the last three completed five-minute observations, strictly `VWAP[1] < VWAP[2] < VWAP[3]`;
+- FUT VWAP slope is rising across the last `VWAP_SLOPE_OBSERVATIONS` completed five-minute observations (default 2), strictly increasing end to end;
 - the candidate CE LTP is **above** its own session option VWAP.
 
 For PE:
 
 - the last closed five-minute FUT candle closes **below** session FUT VWAP;
-- FUT VWAP slope is falling across the last three completed five-minute observations, strictly `VWAP[1] > VWAP[2] > VWAP[3]`;
+- FUT VWAP slope is falling across the last `VWAP_SLOPE_OBSERVATIONS` completed five-minute observations (default 2), strictly decreasing end to end;
 - the candidate PE LTP is **above** its own session option VWAP.
 
-If the last closed candle close equals VWAP, there is no direction and no core setup. If fewer than three completed five-minute VWAP observations exist, the slope check fails and no setup is armed.
+If the last closed candle close equals VWAP, there is no direction and no core setup. If fewer than `VWAP_SLOPE_OBSERVATIONS` completed five-minute VWAP observations exist, the slope check fails and no setup is armed.
 
 When the core setup forms and every hard gate has passed, create exactly one mutable `ArmedSetup`:
 
@@ -525,8 +531,8 @@ Arming rules:
 1. Arming happens only after all hard gates pass and all three core checks pass.
 2. Arming never returns `allowed=true`. The evaluation that creates the setup reports `allowed=false` and `breakout_status` beginning with `ARMED:`. A later evaluation is required for a breakout.
 3. The setup captures the signal candle's high and low exactly. The candidate symbol, strike and expiry are fixed for the life of the setup.
-4. `expires_at` stores the wall-clock deadline `created_at + SETUP_VALIDITY_MINUTES`. The setup also expires when the next five-minute interval after the signal candle closes, or when any new signal candle closes while the setup is still unused, even if the wall-clock deadline has not elapsed. The effective validity is therefore the earliest of those events.
-5. If the wall-clock deadline is at or before `created_at`, the signal candle is already too old; do not arm it.
+4. `expires_at` is the earliest of: the wall-clock deadline `created_at + SETUP_VALIDITY_MINUTES`, and `signal_candle_start + 15 minutes`. Separately, the setup also expires when any new signal candle closes while it is still unused, even if `expires_at` has not elapsed.
+5. If the computed expiry is at or before `created_at`, the signal candle is already too old; do not arm it.
 6. At `now >= expires_at`, or when the next five-minute interval closes, the setup is expired. It can never produce an entry at or after expiry.
 7. If the setup expires unused, record the signal candle timestamp as expired. The same signal candle must never be re-armed, even in the opposite direction, even if the core checks appear again.
 8. If a setup is used, it can never produce a second entry. Wait for a new completed five-minute candle after the position is flat and all gates are valid again.
@@ -876,7 +882,7 @@ These tests protect the exact boundaries and negative invariants in this specifi
 - CE VIX point passes at exactly `-3.0`; PE VIX point passes at exactly the day-open VIX.
 - IV at exactly `0.95` of the average passes the confirmation point; IV at exactly `0.85` does not hard-reject but fails the confirmation point; IV below `0.85` hard-rejects.
 - A setup created on evaluation N never enters on evaluation N; an entry requires evaluation N+1 or later.
-- The setup expiry is the earlier of five minutes after creation and the next completed five-minute interval; entry at the expiry timestamp is rejected.
+- The setup expiry is the earliest of `SETUP_VALIDITY_MINUTES` after creation, the signal candle start plus 15 minutes, and the next completed five-minute interval; entry at the expiry timestamp is rejected.
 - An expired setup's signal candle cannot be re-armed; a different, newly completed five-minute candle is required.
 - A breakout that crosses the signal level but fails the live FUT VWAP check, or the option VWAP check, does not enter.
 - No spot VWAP is computed, stored, logged or used anywhere.

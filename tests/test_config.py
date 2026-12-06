@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import time
+from datetime import datetime, time
 from pathlib import Path
 
 import pytest
@@ -80,17 +80,19 @@ def test_default_times_and_capital_are_safe(tmp_path):
     assert default.skip_expiry_day is False
     assert default.oi_poll_seconds == 180
     assert default.entry_start == time(10, 15, tzinfo=IST)
-    assert default.entry_end == time(13, 45, tzinfo=IST)
+    assert default.entry_end == time(14, 0, tzinfo=IST)
+    assert default.expiry_day_entry_end == time(14, 0, tzinfo=IST)
     assert default.squareoff == time(14, 52, tzinfo=IST)
-    assert default.pcr_ce_threshold == 1.15
-    assert default.pcr_pe_threshold == 0.85
+    assert default.pcr_ce_threshold == 1.10
+    assert default.pcr_pe_threshold == 0.90
     assert default.normal_required_confirmation_score == 2
     assert default.caution_required_confirmation_score == 3
     assert default.iv_confirm_ratio == 0.95
     assert default.iv_crush_reject_ratio == 0.85
     assert default.vix_hard_crush_change_pct == -7.0
     assert default.vix_caution_change_pct == -3.0
-    assert default.setup_validity_minutes == 5
+    assert default.setup_validity_minutes == 10
+    assert default.vwap_slope_observations == 2
     assert default.fallback_freeze_qty_nifty == 1800
     assert default.rest_quote_max_latency_seconds == 3.0
     assert config.env.db_path.name == "state.db"
@@ -208,3 +210,41 @@ def test_effective_max_trades_one_central_limit():
 
     tighter = StrategyConfig(max_trades_per_day=2, max_trades_on_expiry_day=5)
     assert tighter.effective_max_trades(True) == 2
+
+def test_setup_validity_upper_bound_is_fifteen(tmp_path):
+    with pytest.raises(ValueError, match="SETUP_VALIDITY_MINUTES"):
+        load_config(_env_file(tmp_path), environ=_values(SETUP_VALIDITY_MINUTES="20"))
+
+
+def test_vwap_slope_observations_must_be_two_or_three(tmp_path):
+    with pytest.raises(ValueError, match="VWAP_SLOPE_OBSERVATIONS"):
+        load_config(_env_file(tmp_path), environ=_values(VWAP_SLOPE_OBSERVATIONS="4"))
+    config = load_config(_env_file(tmp_path), environ=_values(VWAP_SLOPE_OBSERVATIONS="3"))
+    assert config.strategy.vwap_slope_observations == 3
+
+
+def test_pcr_pe_threshold_must_be_below_pcr_ce(tmp_path):
+    with pytest.raises(ValueError, match="PCR_PE_THRESHOLD"):
+        load_config(
+            _env_file(tmp_path),
+            environ=_values(PCR_CE_THRESHOLD="0.90", PCR_PE_THRESHOLD="0.95"),
+        )
+
+
+def test_entry_window_ends_at_fourteen_hundred_inclusive():
+    config = StrategyConfig()
+    moment = datetime(2026, 1, 5, tzinfo=IST)
+    assert config.is_entry_window(moment.replace(hour=13, minute=55)) is True
+    assert config.is_entry_window(moment.replace(hour=14, minute=0)) is True
+    assert config.is_entry_window(moment.replace(hour=14, minute=1)) is False
+
+
+def test_expiry_day_entry_window_uses_the_earlier_end():
+    config = StrategyConfig()
+    moment = datetime(2026, 1, 5, 13, 55, tzinfo=IST)
+    assert config.is_entry_window(moment, is_expiry_day=True) is True
+
+    early = StrategyConfig(expiry_day_entry_end=time(13, 30, tzinfo=IST))
+    later = datetime(2026, 1, 5, 13, 40, tzinfo=IST)
+    assert early.is_entry_window(later, is_expiry_day=True) is False
+    assert early.is_entry_window(later) is True

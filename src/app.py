@@ -500,7 +500,7 @@ class NiftyGridBuyerApp:
             if self._position is not None:
                 self._manage_position(now, day)
             else:
-                if local_time >= self.settings.entry_end:
+                if local_time >= self.settings.entry_window_end(self._is_expiry_day()):
                     self.logger.info("APP", "Entry window ended; no open position. Stopping")
                     break
                 if day.kill_switch or day.loss_trades >= self.settings.max_loss_trades:

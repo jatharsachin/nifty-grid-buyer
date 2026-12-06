@@ -51,11 +51,12 @@ class EntrySettings(Protocol):
     vix_hard_crush_change_pct: float
     vix_caution_change_pct: float
     setup_validity_minutes: int
+    vwap_slope_observations: int
     oi_poll_seconds: int
     skip_expiry_day: bool
     allow_expiry_day_roll: bool
 
-    def is_entry_window(self, now_ist: datetime) -> bool: ...
+    def is_entry_window(self, now_ist: datetime, is_expiry_day: bool = False) -> bool: ...
 
     def is_after_squareoff(self, now_ist: datetime) -> bool: ...
 
@@ -379,7 +380,7 @@ class EntryEngine:
         )
         gate(
             "entry_window",
-            settings.is_entry_window(now),
+            settings.is_entry_window(now, is_expiry_day),
             f"now {now.timetz().strftime('%H:%M:%S')} IST, window "
             f"{settings.entry_start.strftime('%H:%M')}-{settings.entry_end.strftime('%H:%M')}",
         )
@@ -756,30 +757,37 @@ class EntryEngine:
         else:
             core_check("last_closed_5m", False, "no directional FUT/VWAP setup")
 
-        history = tuple(market.vwap_5m_history[-3:])
-        if len(history) < 3:
+        history = tuple(market.vwap_5m_history[-(int(settings.vwap_slope_observations)):])
+        observations = int(settings.vwap_slope_observations)
+        if len(history) < observations:
             core_check(
                 "vwap_slope",
                 False,
-                f"{len(history)}/3 completed 5-minute VWAP observations",
+                f"{len(history)}/{observations} completed 5-minute VWAP observations",
             )
         elif focus == "CE":
-            rising = history[0] < history[1] < history[2]
+            rising = all(
+                history[index] < history[index + 1]
+                for index in range(len(history) - 1)
+            )
             core_check(
                 "vwap_slope",
                 rising,
-                "FUT VWAP slope rising across the last 3 observations"
+                f"FUT VWAP slope rising across the last {observations} observations"
                 if rising
-                else "FUT VWAP slope is not rising across the last 3 observations",
+                else f"FUT VWAP slope is not rising across the last {observations} observations",
             )
         elif focus == "PE":
-            falling = history[0] > history[1] > history[2]
+            falling = all(
+                history[index] > history[index + 1]
+                for index in range(len(history) - 1)
+            )
             core_check(
                 "vwap_slope",
                 falling,
-                "FUT VWAP slope falling across the last 3 observations"
+                f"FUT VWAP slope falling across the last {observations} observations"
                 if falling
-                else "FUT VWAP slope is not falling across the last 3 observations",
+                else f"FUT VWAP slope is not falling across the last {observations} observations",
             )
         else:
             core_check("vwap_slope", False, "no directional FUT/VWAP setup")
@@ -829,10 +837,9 @@ class EntryEngine:
                     "5-minute candle"
                 )
             else:
-                # SPEC 6.3: lifetime is the earlier of the configured validity
-                # window and the close of the next five-minute interval after
-                # the signal candle.
-                expiry_cap = last.timestamp + timedelta(minutes=10)
+                # SPEC 6.3: lifetime is the earliest of the configured
+                # validity window and 15 minutes after the signal candle start.
+                expiry_cap = last.timestamp + timedelta(minutes=15)
                 expires_at = now + timedelta(
                     minutes=int(settings.setup_validity_minutes)
                 )
@@ -952,7 +959,7 @@ class EntryEngine:
             slope_text = (
                 "FUT VWAP "
                 + ("rising" if focus == "CE" else "falling")
-                + " across the last 3 completed 5-minute observations"
+                + f" across the last {int(self.settings.vwap_slope_observations)} completed 5-minute observations"
             )
             reasons.extend(
                 [

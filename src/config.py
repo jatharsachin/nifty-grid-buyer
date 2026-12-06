@@ -83,7 +83,8 @@ class StrategyConfig:
     t1_sl_buffer_pct: float = 0.00
     data_start: time = time(9, 15, tzinfo=IST)
     entry_start: time = time(10, 15, tzinfo=IST)
-    entry_end: time = time(13, 45, tzinfo=IST)
+    entry_end: time = time(14, 0, tzinfo=IST)
+    expiry_day_entry_end: time = time(14, 0, tzinfo=IST)
     squareoff: time = time(14, 52, tzinfo=IST)
     max_loss_trades: int = 1
     max_trades_per_day: int = 2
@@ -102,15 +103,16 @@ class StrategyConfig:
     interest_rate: float = 0.0
     rest_quote_max_latency_seconds: float = 3.0
     # 3-layer entry engine settings (PCR gate -> confirmation score -> IV/VIX filter).
-    pcr_ce_threshold: float = 1.15
-    pcr_pe_threshold: float = 0.85
+    pcr_ce_threshold: float = 1.10
+    pcr_pe_threshold: float = 0.90
     normal_required_confirmation_score: int = 2
     caution_required_confirmation_score: int = 3
     iv_confirm_ratio: float = 0.95
     iv_crush_reject_ratio: float = 0.85
     vix_hard_crush_change_pct: float = -7.0
     vix_caution_change_pct: float = -3.0
-    setup_validity_minutes: int = 5
+    setup_validity_minutes: int = 10
+    vwap_slope_observations: int = 2
     fallback_freeze_qty_nifty: int = 1800
 
     def validate(self) -> None:
@@ -160,7 +162,7 @@ class StrategyConfig:
         require(isinstance(self.entry_retry_cooldown_seconds, int)
                 and self.entry_retry_cooldown_seconds >= 0,
                 "ENTRY_RETRY_COOLDOWN_SECONDS must be a non-negative integer")
-        for name in ("data_start", "entry_start", "entry_end", "squareoff"):
+        for name in ("data_start", "entry_start", "entry_end", "expiry_day_entry_end", "squareoff"):
             value = getattr(self, name)
             require(isinstance(value, time), f"{name.upper()} must be a time")
             require(value.tzinfo is not None,
@@ -172,6 +174,8 @@ class StrategyConfig:
                 "ENTRY_START must be before ENTRY_END")
         require(self.entry_end < self.squareoff,
                 "ENTRY_END must be before SQUAREOFF")
+        require(self.entry_start < self.expiry_day_entry_end,
+                "EXPIRY_DAY_ENTRY_END must be after ENTRY_START")
         require(self.squareoff <= time(15, 30, tzinfo=IST),
                 "SQUAREOFF must not be after the NSE close (15:30 IST)")
         require(self.interest_rate >= 0, "Interest rate cannot be negative")
@@ -203,16 +207,23 @@ class StrategyConfig:
                 "VIX_HARD_CRUSH_CHANGE_PCT must be below VIX_CAUTION_CHANGE_PCT and "
                 "VIX_CAUTION_CHANGE_PCT must be below 0")
         require(isinstance(self.setup_validity_minutes, int)
-                and 1 <= self.setup_validity_minutes <= 30,
-                "SETUP_VALIDITY_MINUTES must be an integer between 1 and 30")
+                and 1 <= self.setup_validity_minutes <= 15,
+                "SETUP_VALIDITY_MINUTES must be an integer between 1 and 15")
+        require(self.vwap_slope_observations in {2, 3},
+                "VWAP_SLOPE_OBSERVATIONS must be 2 or 3")
         require(isinstance(self.fallback_freeze_qty_nifty, int)
                 and not isinstance(self.fallback_freeze_qty_nifty, bool)
                 and self.fallback_freeze_qty_nifty > 0,
                 "FALLBACK_FREEZE_QTY_NIFTY must be a positive integer")
 
-    def is_entry_window(self, now_ist: datetime) -> bool:
+    def entry_window_end(self, is_expiry_day: bool = False) -> time:
+        if is_expiry_day:
+            return min(self.entry_end, self.expiry_day_entry_end)
+        return self.entry_end
+
+    def is_entry_window(self, now_ist: datetime, is_expiry_day: bool = False) -> bool:
         local = ensure_ist(now_ist)
-        return self.entry_start <= local.timetz() <= self.entry_end
+        return self.entry_start <= local.timetz() <= self.entry_window_end(is_expiry_day)
 
     def effective_max_trades(self, is_expiry_day: bool) -> int:
         """One central daily entry limit.
@@ -291,6 +302,7 @@ _ENV_NUMBERS = {
     "VIX_HARD_CRUSH_CHANGE_PCT": ("vix_hard_crush_change_pct", float),
     "VIX_CAUTION_CHANGE_PCT": ("vix_caution_change_pct", float),
     "SETUP_VALIDITY_MINUTES": ("setup_validity_minutes", int),
+    "VWAP_SLOPE_OBSERVATIONS": ("vwap_slope_observations", int),
     "FALLBACK_FREEZE_QTY_NIFTY": ("fallback_freeze_qty_nifty", int),
 }
 _ENV_BOOLS = {
@@ -302,6 +314,7 @@ _ENV_TIMES = {
     "DATA_START": "data_start",
     "ENTRY_START": "entry_start",
     "ENTRY_END": "entry_end",
+    "EXPIRY_DAY_ENTRY_END": "expiry_day_entry_end",
     "SQUAREOFF": "squareoff",
 }
 
