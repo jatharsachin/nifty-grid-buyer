@@ -31,6 +31,8 @@ echo   6. Replay recorded days
 echo   7. Run all tests
 echo   8. Show today's summary
 echo   9. Check instruments (works on holidays)
+echo   10. Export today's data for Home PC
+echo   11. Import Office PC data
 echo   0. Exit
 echo.
 set "CHOICE="
@@ -45,6 +47,8 @@ if "!CHOICE!"=="6" goto opt6
 if "!CHOICE!"=="7" goto opt7
 if "!CHOICE!"=="8" goto opt8
 if "!CHOICE!"=="9" goto opt9
+if "!CHOICE!"=="10" goto opt10
+if "!CHOICE!"=="11" goto opt11
 if "!CHOICE!"=="0" goto goodbye
 echo Please type a number from the list.
 pause
@@ -93,6 +97,14 @@ goto menu
 
 :opt9
 call "9_CHECK_INSTRUMENTS.bat"
+goto menu
+
+:opt10
+call "EXPORT_TODAY_DATA.bat"
+goto menu
+
+:opt11
+call "IMPORT_OFFICE_DATA.bat"
 goto menu
 
 :goodbye

@@ -17,3 +17,4 @@ __pycache__/
 logs/
 journal.csv
 REVIEW_BUNDLE.md
+*.zip

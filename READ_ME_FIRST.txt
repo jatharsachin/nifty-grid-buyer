@@ -41,6 +41,25 @@ START_HERE.bat ............ The main menu. Double-click this one.
 7_RUN_TESTS.bat ........... Runs all automated tests.
 8_TODAY_SUMMARY.bat ....... Shows today's journal and recorded files.
 9_CHECK_INSTRUMENTS.bat ... Checks the NIFTY instrument list. Works on holidays.
+EXPORT_TODAY_DATA.bat ..... Zips today's recordings for the Home PC.
+IMPORT_OFFICE_DATA.bat .... Imports a ZIP exported on the Office PC.
+
+
+OFFICE TO HOME DATA TRANSFER
+---------------------------
+ON THE OFFICE PC (after stopping the algo with Ctrl+C):
+1. Double-click START_HERE.bat and choose 10, or run EXPORT_TODAY_DATA.bat.
+2. Type YES when asked.
+3. A ZIP file appears on the Desktop. Its SHA256 checksum is shown.
+4. Copy the ZIP to Google Drive, OneDrive or a USB stick.
+
+ON THE HOME PC:
+1. Double-click START_HERE.bat and choose 11, or run IMPORT_OFFICE_DATA.bat.
+2. Drag the ZIP into the window and press Enter.
+3. Existing recording dates are never overwritten. If a date already
+   exists, the import stops and shows both paths.
+4. Office journals and logs are stored under runtime\office_imports\
+   so the Home PC's own files are never replaced.
 CREATE_DESKTOP_SHORTCUT.bat  Puts a "NIFTY Algo" shortcut on your desktop.
 READ_ME_FIRST.txt ......... This guide.
 
