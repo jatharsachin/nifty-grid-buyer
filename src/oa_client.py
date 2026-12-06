@@ -103,6 +103,9 @@ class Quote:
     previous_close: float
     volume: float
     timestamp: datetime
+    # True only when the timestamp came from the exchange payload.  The risk
+    # loop must not accept a locally-stamped fallback as a fresh REST quote.
+    timestamp_is_exchange: bool = False
 
 
 @dataclass(frozen=True)
@@ -686,7 +689,10 @@ def _quote(payload: Mapping[str, Any], *, symbol: str, exchange: str) -> Quote:
     close = _number(data.get("close")) or 0.0
     prev_close = _number(data.get("prev_close")) or _number(data.get("previous_close")) or close
     volume = _number(data.get("volume")) or 0.0
-    timestamp = timestamp_from_millis(data.get("timestamp"), fallback=now_ist()) or now_ist()
+    raw_timestamp = data.get("timestamp")
+    parsed_timestamp = timestamp_from_millis(raw_timestamp)
+    timestamp_is_exchange = parsed_timestamp is not None
+    timestamp = parsed_timestamp or now_ist()
     return Quote(
         symbol=symbol,
         exchange=exchange,
@@ -698,6 +704,7 @@ def _quote(payload: Mapping[str, Any], *, symbol: str, exchange: str) -> Quote:
         previous_close=prev_close,
         volume=volume,
         timestamp=timestamp,
+        timestamp_is_exchange=timestamp_is_exchange,
     )
 
 

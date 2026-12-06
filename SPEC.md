@@ -717,7 +717,7 @@ The risk manager is a deterministic, pure state machine. Prices are rounded to t
 | T2 | LTP `>= entry_price * 1.50` | Sell 50% of lots remaining after T1; move `active_sl` to `entry_price * 1.25`. |
 | T3 | LTP `>= entry_price * 1.75` | Sell 50% of lots remaining after T2; move `active_sl` to `entry_price * 1.50`. |
 | T4 | LTP `>= entry_price * 2.00` | No further partial sale; move the runner stop to `entry_price * 1.75` once. |
-| Stop loss | LTP `<= active_sl` | Exit all remaining lots and set the daily kill switch. |
+| Stop loss | LTP `<= active_sl` | Exit all remaining lots; set the daily kill switch only when the position's realised P&L is negative (never for a breakeven/profitable trailing stop). |
 | Daily loss | Effective day P&L `<= -DAILY_MAX_LOSS_RS` | Exit all remaining lots and set the daily kill switch. |
 | Square-off | IST time `>= SQUAREOFF` | Exit all remaining lots. No new entry. |
 | Kill switch | Active for the day | Flatten any remaining position; no new entries. |
@@ -725,12 +725,16 @@ The risk manager is a deterministic, pure state machine. Prices are rounded to t
 Rules:
 
 - The kill switch activates only on a losing full exit: the initial stop loss when the position's realised P&L is negative, or the daily-loss exit. It does not activate on trailing-stop exits after T1/T2 (breakeven or profitable), on T1/T2/T3 partial exits, on the runner exit, or on the 14:52 square-off. A target hit does not set the kill switch.
+- A forced full exit carries an explicit kill-switch flag. Daily-loss exits and explicit daily kill-switch exits set it; square-off, `square_off_no_quote`, shutdown, day-close, trailing stops and manual/reconciliation exits do not. The day kill switch is persisted only when that flag is set or the risk manager already set it on the position.
 - A trailing-stop exit still counts toward `MAX_TRADES_PER_DAY`, and if its realised P&L for that position is negative it also counts toward `MAX_LOSS_TRADES`.
 - LTP at exactly `active_sl` triggers the stop; LTP at exactly a target triggers that target.
 - Targets are entry-price multiples, not percentages of the current price.
 - If only one lot remains, the target stages must not fully scale out; the runner remains until stop, daily loss, square-off or kill switch.
 - Stage flags (`t1_done`, `t2_done`, `t3_done`, `runner_sl_stepped`) prevent duplicate scale-outs or repeated stop moves.
 - Partial fills are reconciled with the planned action: unfilled lots are restored, realised P&L is corrected to the actual fill, and the next tick can safely retry only the unfilled exit.
+- An entry with any positive filled quantity always becomes a persisted `TradePosition` for the filled lots, even when the entry was partial or its overall result was not ok. The unfilled remainder is cancelled under the bounded policy, the filled option is subscribed, and normal risk management starts immediately. The logical trade count is incremented exactly once for the parent entry, before any further failure path.
+- A positive fill that is not a whole lot multiple, has no positive finite average price, or has an ambiguous broker outcome consumes the trade count and puts the process into `SAFE_MODE` after any valid part is persisted. The broker is never assumed flat and new entries stay blocked until manual reconciliation.
+- A zero-fill rejection or cancellation creates no position, consumes no trade, and starts the entry retry cooldown.
 - Stop-loss, daily-loss, kill-switch and square-off exits are grouped as one logical flatten operation. A second full exit must not be sent while a live flatten exists.
 
 ### 9.2 Execution safety
@@ -802,6 +806,11 @@ Structured logs are JSONL with safe event/category/message fields and sanitised 
 - Ticks are cached with exchange timestamps and receipt timestamps. Stale ticks fail the quote-freshness gate.
 - If the WebSocket is missing or stale, the market-data layer may fetch a REST `quotes` fallback for the current evaluation.
 - Exits never depend on the WebSocket alone; the REST fallback must be available for risk-reducing exits.
+- With an open position, a fresh WebSocket option tick is used directly. A stale or missing WebSocket tick triggers a REST `quotes` fallback at most once per second.
+- A REST fallback is accepted only when its LTP is positive and finite, the quote carries an exchange timestamp, and that timestamp is fresh within `STALE_TICK_SECONDS`. A locally-stamped quote or an old cached tick is never passed to the risk manager as fresh data.
+- A fresh REST fallback is evaluated by the risk manager exactly like a WebSocket quote, so stop loss, targets, daily loss and square-off stay active.
+- When neither source is fresh before square-off, no target or stop is evaluated from stale prices, a high-priority warning is logged, and the check retries after one second. Risk monitoring is never silently disabled.
+- At or after 14:52 the broker net position is reconciled and a `MARKET` flatten is sent even when no fresh option quote exists. The entry price is then a journal reference only; it is never treated as a real fill.
 - Subscriptions are added for the FUT, Spot and candidate option, and removed when no longer needed.
 - Feed failures and reconnects are logged and journalled; they never silently widen a spread, change a trigger or bypass a hard gate.
 

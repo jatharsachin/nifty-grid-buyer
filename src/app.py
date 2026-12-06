@@ -138,6 +138,7 @@ class NiftyGridBuyerApp:
         self._last_vwap_poll = 0.0
         self._last_vix_poll = 0.0
         self._last_option_ltp: float | None = None
+        self._last_rest_quote_at: datetime | None = None
         self._cooldown_until: datetime | None = None
         self._freeze_cache: dict[str, int] = {}
         self._freeze_fallback_warned = False
@@ -319,6 +320,7 @@ class NiftyGridBuyerApp:
             ltp=reference,
             reason="shutdown",
             stage="SHUTDOWN",
+            set_kill_switch=False,
         )
         if not success:
             self.logger.critical(
@@ -444,7 +446,13 @@ class NiftyGridBuyerApp:
             local_time = now.astimezone(IST).timetz()
             if local_time >= dtime(15, 30, tzinfo=IST):
                 if self._position is not None:
-                    self._force_exit_all(now, self._last_option_ltp or self._position.state.entry_price, "day_close", "DAY_CLOSE")
+                    self._force_exit_all(
+                        now,
+                        self._last_option_ltp or self._position.state.entry_price,
+                        "day_close",
+                        "DAY_CLOSE",
+                        set_kill_switch=False,
+                    )
                 break
 
             if self._position is not None:
@@ -773,10 +781,10 @@ class NiftyGridBuyerApp:
                     print(expiry_status_line(True, day.trades_count, limit))
                 except Exception:  # noqa: BLE001 - console output is best effort.
                     pass
-        if result.safe_mode:
-            self._set_safe_mode("Entry order outcome is uncertain")
-            return
-        if not result.ok:
+        if filled_quantity <= 0:
+            if result.safe_mode:
+                self._set_safe_mode("Entry order outcome is uncertain")
+                return
             self._cooldown_until = now + timedelta(seconds=self.settings.entry_retry_cooldown_seconds)
             self.journal.append(
                 "ENTRY_FAILED",
@@ -788,14 +796,19 @@ class NiftyGridBuyerApp:
             )
             self.logger.warning("ENTRY", f"Entry failed: {result.message}")
             return
-        lots = filled_quantity // instrument.lot_size
-        if lots < 1:
-            self._cooldown_until = now + timedelta(seconds=self.settings.entry_retry_cooldown_seconds)
-            self.logger.warning("ENTRY", "Entry filled less than one lot")
+        lots, remainder = divmod(filled_quantity, instrument.lot_size)
+        if remainder or lots < 1:
+            # A positive but non-whole-lot fill cannot be represented safely.
+            # Never assume the broker is flat.
+            self._set_safe_mode(
+                "Entry fill is not a whole lot multiple; broker position must be reconciled"
+            )
             return
         entry_price = float(result.average_price)
-        if entry_price <= 0:
-            self._set_safe_mode("Entry filled without an average price")
+        if not math.isfinite(entry_price) or entry_price <= 0:
+            self._set_safe_mode(
+                "Entry filled without a valid average price; broker position must be reconciled"
+            )
             return
         active_sl = round_to_tick(entry_price * (1.0 - self.settings.initial_sl_pct), tick_size)
         if active_sl >= entry_price:
@@ -869,53 +882,66 @@ class NiftyGridBuyerApp:
             active_sl=active_sl,
             simulated=result.simulated,
         )
+        if result.safe_mode:
+            # The known part is persisted first; new entries stay blocked until
+            # the broker books are reconciled manually.
+            self._set_safe_mode(
+                "Entry order outcome is uncertain; broker position persisted for reconciliation"
+            )
+            return
+        if not result.ok:
+            # Partial fill: the position is now managed normally and the
+            # unfilled remainder was cancelled by the bounded execution policy.
+            self.journal.append(
+                "ENTRY_PARTIAL",
+                trade_date=self.today,
+                position_id=position_id,
+                symbol=instrument.symbol,
+                direction=decision.direction,
+                lots=lots,
+                quantity=filled_quantity,
+                price=entry_price,
+                reason=result.message,
+                details={
+                    "requested_lots": decision.lots,
+                    "order_ids": result.order_ids,
+                    "remainder": "cancelled by the bounded execution policy",
+                },
+            )
+            self.logger.warning(
+                "ENTRY",
+                "Entry partially filled; managing the filled quantity",
+                position_id=position_id,
+                filled_quantity=filled_quantity,
+                requested_quantity=decision.quantity,
+            )
 
     # ------------------------------------------------------------ monitoring
     def _manage_position(self, now: datetime, day: Any) -> None:
         if self._position is None:
             return
         local_time = now.astimezone(IST).timetz()
-        snapshot = self.market_data.get_price(
-            self._position.symbol,
-            self._position.exchange,
-            now=now,
-            allow_stale=False,
-        )
-        if snapshot is not None and snapshot.fresh:
-            self._last_option_ltp = snapshot.ltp
-        elif local_time < self.settings.squareoff:
-            stale = self.market_data.get_price(
-                self._position.symbol,
-                self._position.exchange,
-                now=now,
-                allow_stale=True,
-            )
-            if stale is not None:
-                self._last_option_ltp = stale.ltp
-            self._warn("Option LTP is stale; waiting for a fresh quote")
-            return
-        else:
-            snapshot = self.market_data.get_price(
-                self._position.symbol,
-                self._position.exchange,
-                now=now,
-                allow_stale=True,
-            )
-            if snapshot is not None:
-                self._last_option_ltp = snapshot.ltp
-
-        ltp = self._last_option_ltp
-        if ltp is None or ltp <= 0:
+        ltp = self._fresh_option_price(now)
+        if ltp is None:
             if local_time >= self.settings.squareoff:
+                # No trustworthy quote: flatten with a MARKET exit anyway.
+                # The entry price is a journal reference, not a real fill.
                 self._force_exit_all(
                     now,
                     self._position.state.entry_price,
                     "square_off_no_quote",
                     "SQUAREOFF",
+                    set_kill_switch=False,
                 )
             else:
-                self._warn("No option LTP available for risk checks")
+                self.logger.warning(
+                    "RISK",
+                    "Option quote is stale and no fresh REST fallback is available; "
+                    "risk checks will retry in one second",
+                    symbol=self._position.symbol,
+                )
             return
+        self._last_option_ltp = ltp
 
         planned, actions = process_tick(
             self._position.state,
@@ -928,6 +954,64 @@ class NiftyGridBuyerApp:
             self.store.upsert_position(self._position)
             return
         self._apply_risk_actions(planned, actions, ltp, day, now)
+
+    def _fresh_option_price(self, now: datetime) -> float | None:
+        """Fresh WebSocket quote first, then a strictly validated REST fallback."""
+
+        if self._position is None:
+            return None
+        symbol = self._position.symbol
+        exchange = self._position.exchange
+        tick = self.feed.cache.get(symbol, exchange) if self.feed is not None else None
+        if tick is not None and is_fresh(
+            tick.timestamp, now, self.settings.stale_tick_seconds
+        ):
+            return float(tick.ltp)
+        return self._rest_option_quote(now)
+
+    def _rest_option_quote(self, now: datetime) -> float | None:
+        """One REST quotes call per second, accepted only when genuinely fresh."""
+
+        if self._position is None:
+            return None
+        if (
+            self._last_rest_quote_at is not None
+            and (now - self._last_rest_quote_at).total_seconds() < 1.0
+        ):
+            return None
+        self._last_rest_quote_at = now
+        try:
+            quote = self.client.quotes(
+                self._position.symbol, self._position.exchange
+            )
+        except Exception as exc:  # noqa: BLE001 - fallback failure is reported.
+            self.logger.warning(
+                "RISK",
+                "REST option quote fallback failed",
+                symbol=self._position.symbol,
+                error=str(exc),
+            )
+            return None
+        ltp = float(getattr(quote, "ltp", 0) or 0)
+        if not math.isfinite(ltp) or ltp <= 0:
+            self.logger.warning(
+                "RISK", "REST option quote has no positive finite LTP; rejected"
+            )
+            return None
+        timestamp = getattr(quote, "timestamp", None)
+        if not getattr(quote, "timestamp_is_exchange", False) or timestamp is None:
+            self.logger.warning(
+                "RISK", "REST option quote has no exchange timestamp; rejected"
+            )
+            return None
+        if not is_fresh(timestamp, now, self.settings.stale_tick_seconds):
+            self.logger.warning(
+                "RISK",
+                "REST option quote is stale; rejected instead of substituting it",
+                timestamp=timestamp.isoformat(),
+            )
+            return None
+        return ltp
 
     def _apply_risk_actions(
         self,
@@ -1089,6 +1173,8 @@ class NiftyGridBuyerApp:
         ltp: float,
         reason: str,
         stage: str,
+        *,
+        set_kill_switch: bool = False,
     ) -> bool:
         if self._position is None:
             return True
@@ -1101,7 +1187,11 @@ class NiftyGridBuyerApp:
             self._close_position(state, self.store.get_or_create_trading_day(self.today, now), now)
             return True
         plan = copy.deepcopy(state)
-        plan.kill_switch = True
+        # Only a daily-loss exit (or an explicit kill-switch exit) arms the kill
+        # switch. Square-off, shutdown and risk-reducing exits never do, and an
+        # already-active risk-manager kill switch is always preserved.
+        arm_kill = bool(set_kill_switch) or reason == "daily_max_loss"
+        plan.kill_switch = arm_kill or state.kill_switch
         plan.exit_reason = reason
         plan.realized_pnl += (ltp - state.entry_price) * state.remaining_lots * state.lot_size
         action = RiskAction(
