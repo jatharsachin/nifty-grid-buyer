@@ -40,6 +40,7 @@ START_HERE.bat ............ The main menu. Double-click this one.
 6_REPLAY_RECORDED.bat ..... Replays days that were recorded earlier.
 7_RUN_TESTS.bat ........... Runs all automated tests.
 8_TODAY_SUMMARY.bat ....... Shows today's journal and recorded files.
+9_CHECK_INSTRUMENTS.bat ... Checks the NIFTY instrument list. Works on holidays.
 CREATE_DESKTOP_SHORTCUT.bat  Puts a "NIFTY Algo" shortcut on your desktop.
 READ_ME_FIRST.txt ......... This guide.
 

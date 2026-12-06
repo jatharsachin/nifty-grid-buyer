@@ -383,7 +383,8 @@ class NiftyGridBuyerApp:
     # --------------------------------------------------------------- startup
     def _startup_contracts(self) -> None:
         frame = self.client.instruments("NFO")
-        self._master = InstrumentMaster.from_dataframe(frame)
+        self._master = InstrumentMaster.from_dataframe(frame, today=self.today)
+        self.logger.info("INSTR", self._master.load_stats.summary())
         future = self._master.nearest_future(self.today)
         try:
             _, freeze_note = resolve_freeze_qty(

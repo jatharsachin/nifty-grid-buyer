@@ -113,30 +113,42 @@ def download_range(
             "lot_size": None,
             "notes": [],
         }
-        future = None
         try:
-            future = master.nearest_future(trade_date)
-        except Exception as exc:  # noqa: BLE001 - a missing contract is data, not a crash.
-            entry["notes"].append(f"futures_unavailable: {exc}")
-        if future is not None:
-            entry["lot_size"] = future.lot_size
+            future = None
+            try:
+                future = master.nearest_future(trade_date)
+            except Exception as exc:  # noqa: BLE001 - a missing contract is data, not a crash.
+                entry["notes"].append(f"futures_unavailable: {exc}")
+            if future is not None:
+                entry["lot_size"] = future.lot_size
+                _download_series(
+                    client, directory, "fut", future.symbol, "NFO",
+                    trade_date, entry, sleep=sleep, logger=logger,
+                )
             _download_series(
-                client, directory, "fut", future.symbol, "NFO",
+                client, directory, "spot", "NIFTY", "NSE_INDEX",
                 trade_date, entry, sleep=sleep, logger=logger,
             )
-        _download_series(
-            client, directory, "spot", "NIFTY", "NSE_INDEX",
-            trade_date, entry, sleep=sleep, logger=logger,
-        )
-        _download_series(
-            client, directory, "vix", "INDIAVIX", "NSE_INDEX",
-            trade_date, entry, sleep=sleep, logger=logger,
-        )
-        _download_options(
-            client, master, directory, trade_date, entry,
-            sleep=sleep, logger=logger,
-        )
-        write_coverage(directory / "coverage.json", entry)
+            _download_series(
+                client, directory, "vix", "INDIAVIX", "NSE_INDEX",
+                trade_date, entry, sleep=sleep, logger=logger,
+            )
+            _download_options(
+                client, master, directory, trade_date, entry,
+                sleep=sleep, logger=logger,
+            )
+        except Exception as exc:  # noqa: BLE001 - one date must never stop the run.
+            entry["failed"] = str(exc)
+            entry["notes"].append(f"date_failed: {exc}")
+            if logger is not None:
+                logger.error(
+                    "DOWNLOAD",
+                    "Date failed; continuing with the next date",
+                    date=trade_date.isoformat(),
+                    error=str(exc),
+                )
+        else:
+            write_coverage(directory / "coverage.json", entry)
         coverage[trade_date.isoformat()] = entry
     return coverage
 
@@ -268,6 +280,9 @@ def coverage_report(coverage: dict[str, dict[str, Any]]) -> str:
     earliest_fut: str | None = None
     for date_text in sorted(coverage):
         entry = coverage[date_text]
+        if entry.get("failed"):
+            lines.append(f"  {date_text}: FAILED - {entry['failed']}")
+            continue
         series = entry.get("series", {})
         available = sorted(
             name for name, status in series.items() if status in {"ok", "cached"}
@@ -275,6 +290,8 @@ def coverage_report(coverage: dict[str, dict[str, Any]]) -> str:
         if "fut" in available and earliest_fut is None:
             earliest_fut = date_text
         lines.append(f"  {date_text}: {', '.join(available) or 'no series'}")
+        for note in (entry.get("notes") or [])[:3]:
+            lines.append(f"      note: {note}")
     lines.append(f"Earliest date with FUT data: {earliest_fut or 'none'}")
     return "\n".join(lines)
 
@@ -306,7 +323,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         client.connect()
-        master = InstrumentMaster.from_dataframe(client.instruments("NFO"))
+        master = InstrumentMaster.from_dataframe(
+            client.instruments("NFO"), today=start
+        )
+        logger.info("DOWNLOAD", master.load_stats.summary())
         coverage = download_range(
             client=client,
             master=master,

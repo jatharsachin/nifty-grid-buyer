@@ -10,11 +10,12 @@ from __future__ import annotations
 import math
 import re
 import statistics
-from dataclasses import dataclass, replace
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .config import IST
+from .config import IST, now_ist
 
 
 class InstrumentError(ValueError):
@@ -68,10 +69,40 @@ class ExpiryChoice:
     reason: str
 
 
+@dataclass(frozen=True)
+class MasterLoadStats:
+    """What the NIFTY filter did while loading the master."""
+
+    kept: int = 0
+    skipped: dict[str, int] = field(default_factory=dict)
+    scaled_strikes: bool = False
+
+    @property
+    def skipped_total(self) -> int:
+        return sum(self.skipped.values())
+
+    def summary(self) -> str:
+        reasons = ", ".join(
+            f"{reason} {count}" for reason, count in sorted(self.skipped.items())
+        )
+        text = (
+            f"instrument master: kept {self.kept} NIFTY rows, "
+            f"skipped {self.skipped_total} ({reasons or 'none'})"
+        )
+        if self.scaled_strikes:
+            text += "; scaled strikes detected and divided by 100"
+        return text
+
+
 class InstrumentMaster:
     """Normalised view of the NFO instrument master."""
 
-    def __init__(self, instruments: Iterable[InstrumentSpec]) -> None:
+    def __init__(
+        self,
+        instruments: Iterable[InstrumentSpec],
+        *,
+        load_stats: MasterLoadStats | None = None,
+    ) -> None:
         seen: dict[tuple[str, str], InstrumentSpec] = {}
         for item in instruments:
             key = (item.exchange.upper(), item.symbol.upper())
@@ -79,10 +110,22 @@ class InstrumentMaster:
         if not seen:
             raise InstrumentError("Instrument master is empty")
         self._instruments = tuple(seen.values())
+        self.load_stats = load_stats or MasterLoadStats(kept=len(self._instruments))
 
     @classmethod
-    def from_dataframe(cls, frame: Any) -> "InstrumentMaster":
-        """Build from the pandas DataFrame returned by ``api.instruments``."""
+    def from_dataframe(
+        cls,
+        frame: Any,
+        *,
+        today: date | None = None,
+    ) -> "InstrumentMaster":
+        """Build from the DataFrame returned by ``api.instruments``.
+
+        The NFO master contains every underlying (NIFTY, BANKNIFTY, stocks,
+        ...).  Only NIFTY FUT/CE/PE rows are kept; malformed individual rows
+        are skipped and counted, and the loader fails closed only when the
+        result is unusable for the strategy.
+        """
 
         if frame is None:
             raise InstrumentError("Instrument master is unavailable")
@@ -102,7 +145,50 @@ class InstrumentMaster:
             raise InstrumentError("Could not read the instrument master") from exc
         if not records:
             raise InstrumentError("Instrument master is empty")
-        return cls(_row_to_spec(row) for row in records)
+
+        kept: list[InstrumentSpec] = []
+        skipped: Counter[str] = Counter()
+        for row in records:
+            try:
+                data = _lower_keys(row)
+            except InstrumentError:
+                skipped["unreadable row"] += 1
+                continue
+            if _underlying_from_text(
+                _pick(data, "name", "underlying", "symbol_name"),
+                _pick(data, "symbol", "tradingsymbol", "trading_symbol"),
+            ) != "NIFTY":
+                continue
+            spec, reason = _row_to_spec(data)
+            if spec is None:
+                skipped[reason] += 1
+                continue
+            kept.append(spec)
+
+        scaled = _unscale_strikes(kept)
+        stats = MasterLoadStats(
+            kept=len(kept), skipped=dict(skipped), scaled_strikes=scaled
+        )
+        master = cls(kept, load_stats=stats)
+        options = [item for item in master._instruments if item.is_option]
+        futures = [item for item in master._instruments if item.is_future]
+        if not options:
+            raise InstrumentError(
+                "No usable NIFTY option rows were found in the instrument master "
+                f"({stats.summary()})"
+            )
+        if not futures:
+            raise InstrumentError(
+                "No usable NIFTY futures rows were found in the instrument master "
+                f"({stats.summary()})"
+            )
+        if today is not None and not any(
+            item.expiry is not None and item.expiry >= today for item in options
+        ):
+            raise InstrumentError(
+                f"No unexpired NIFTY option expiry on or after {today}"
+            )
+        return master
 
     @property
     def instruments(self) -> tuple[InstrumentSpec, ...]:
@@ -337,48 +423,99 @@ def resolve_freeze_qty(
     return configured, ""
 
 
-def _row_to_spec(row: Any) -> InstrumentSpec:
-    data = _lower_keys(row)
+def _normalise_instrument_type(raw_type: Any, symbol: Any) -> str:
+    """Map OpenAlgo instrument types to FUT, CE, PE or ``""``."""
+
+    text = str(raw_type or "").strip().upper()
+    symbol_text = str(symbol or "").strip().upper()
+    if text in {"FUT", "FUTIDX"}:
+        return "FUT"
+    if text in {"CE", "PE"}:
+        return text
+    if text in {"OPT", "OPTIDX"} or not text:
+        if symbol_text.endswith("CE"):
+            return "CE"
+        if symbol_text.endswith("PE"):
+            return "PE"
+        if symbol_text.endswith("FUT"):
+            return "FUT"
+    return ""
+
+
+def _row_to_spec(data: Mapping[str, Any]) -> tuple[InstrumentSpec | None, str]:
+    """Parse one NIFTY row. Returns ``(spec, "")`` or ``(None, skip reason)``."""
+
     symbol = _text(_pick(data, "symbol", "tradingsymbol", "trading_symbol"))
+    if not symbol:
+        return None, "missing symbol"
     exchange = _text(_pick(data, "exchange", "exch"), default="NFO").upper()
     name = _text(_pick(data, "name", "underlying", "symbol_name"), default="")
-    instrument_type = _text(
-        _pick(data, "instrumenttype", "instrument_type", "type"),
-        default="",
-    ).upper()
-    lot_size = _positive_int(_pick(data, "lotsize", "lot_size", "lot"), "lot_size")
-    tick_size = _positive_float(_pick(data, "tick_size", "ticksize", "tick"), "tick_size")
+    instrument_type = _normalise_instrument_type(
+        _pick(data, "instrumenttype", "instrument_type", "type"), symbol
+    )
+    if instrument_type not in {"FUT", "CE", "PE"}:
+        return None, "unsupported type"
+    try:
+        lot_size = _positive_int(_pick(data, "lotsize", "lot_size", "lot"), "lot_size")
+    except InstrumentError:
+        return None, "bad lot size"
+    try:
+        tick_size = _positive_float(_pick(data, "tick_size", "ticksize", "tick"), "tick_size")
+    except InstrumentError:
+        return None, "bad tick size"
     expiry = parse_expiry(_pick(data, "expiry", "expiry_date", "expirydate"))
-    strike_raw = _pick(data, "strike", "strikeprice", "strike_price")
+    if expiry is None:
+        return None, "bad expiry"
     strike = None
-    if strike_raw is not None and str(strike_raw).strip().lower() not in {"", "0", "nan", "none", "nat"}:
-        strike = _positive_float(strike_raw, "strike")
+    if instrument_type in {"CE", "PE"}:
+        try:
+            strike = _positive_float(
+                _pick(data, "strike", "strikeprice", "strike_price"), "strike"
+            )
+        except InstrumentError:
+            return None, "bad strike"
     freeze_raw = _pick(data, "freeze_qty", "freezeqty", "freeze_quantity")
     freeze_qty = None
     if freeze_raw is not None and str(freeze_raw).strip().lower() not in {"", "0", "nan", "none"}:
-        freeze_qty = _positive_int(freeze_raw, "freeze_qty")
+        try:
+            freeze_qty = _positive_int(freeze_raw, "freeze_qty")
+        except InstrumentError:
+            freeze_qty = None
     token = _text(_pick(data, "token", "instrument_token"), default="")
-    if not symbol:
-        raise InstrumentError("Instrument row has no symbol")
-    if instrument_type in {"OPTIDX", "OPT"} and not instrument_type.endswith("CE"):
-        # Some masters use OPTIDX for both legs; the symbol suffix wins.
-        upper_symbol = symbol.upper()
-        if upper_symbol.endswith("CE"):
-            instrument_type = "CE"
-        elif upper_symbol.endswith("PE"):
-            instrument_type = "PE"
-    return InstrumentSpec(
-        symbol=symbol,
-        exchange=exchange,
-        name=name,
-        instrument_type=instrument_type,
-        lot_size=lot_size,
-        tick_size=tick_size,
-        expiry=expiry,
-        strike=strike,
-        freeze_qty=freeze_qty,
-        token=token,
+    return (
+        InstrumentSpec(
+            symbol=symbol,
+            exchange=exchange,
+            name=name,
+            instrument_type=instrument_type,
+            lot_size=lot_size,
+            tick_size=tick_size,
+            expiry=expiry,
+            strike=strike,
+            freeze_qty=freeze_qty,
+            token=token,
+        ),
+        "",
     )
+
+
+def _unscale_strikes(specs: list[InstrumentSpec]) -> bool:
+    """Detect x100 strikes from NIFTY option rows and divide them once."""
+
+    strikes = sorted(
+        float(item.strike)
+        for item in specs
+        if item.is_option and item.strike is not None and item.strike > 0
+    )
+    if not strikes:
+        return False
+    median = strikes[len(strikes) // 2]
+    if median <= 100_000:
+        return False
+    for index, item in enumerate(specs):
+        if item.is_option and item.strike is not None:
+            specs[index] = replace(item, strike=float(item.strike) / 100.0)
+    return True
 
 
 def _lower_keys(row: Any) -> dict[str, Any]:
@@ -425,10 +562,119 @@ def _positive_float(value: Any, name: str) -> float:
     return number
 
 
+def _underlying_from_text(name: Any, symbol: Any) -> str:
+    """The underlying code: first token of the display name, else the symbol prefix."""
+
+    text = str(name or "").strip().upper()
+    if text:
+        return text.split()[0]
+    match = re.match(r"([A-Z]+)", str(symbol or "").upper())
+    return match.group(1) if match else ""
+
+
 def _is_nifty(item: InstrumentSpec) -> bool:
-    name = item.name.upper().strip()
-    symbol = item.symbol.upper().strip()
-    return name == "NIFTY" or name.startswith("NIFTY ") or symbol.startswith("NIFTY")
+    return _underlying_from_text(item.name, item.symbol) == "NIFTY"
+
+
+# ---------------------------------------------------------------------- check
+def check_instruments(
+    client: Any,
+    *,
+    today: date | None = None,
+    fallback_freeze_qty: int = 1800,
+    print_fn: Callable[[str], None] = print,
+) -> int:
+    """Plain-English instrument self-check.  Places no orders."""
+
+    moment = today or now_ist().date()
+    try:
+        frame = client.instruments("NFO")
+        master = InstrumentMaster.from_dataframe(frame, today=moment)
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        print_fn(f"INSTRUMENT CHECK: FAILED - {exc}")
+        return 1
+    stats = master.load_stats
+    print_fn(stats.summary())
+    try:
+        choice = master.choose_option_expiry(
+            moment, skip_expiry_day=False, allow_expiry_day_roll=True
+        )
+        expiry = choice.expiry
+        if expiry is None:
+            raise InstrumentError("No unexpired NIFTY option expiry found")
+        print_fn(
+            f"Nearest option expiry: {expiry.isoformat()} "
+            f"({'today' if expiry == moment else 'not today'})"
+        )
+        future = master.nearest_future(moment)
+        print_fn(f"Current-month NIFTY FUT: {future.symbol}")
+        strikes = master.option_strikes(expiry)
+        if not strikes:
+            raise InstrumentError("No NIFTY option strikes for the nearest expiry")
+        instrument = master.find_option(expiry, strikes[len(strikes) // 2], "CE")
+        freeze, _ = resolve_freeze_qty(
+            instrument.freeze_qty,
+            fallback=int(fallback_freeze_qty),
+            lot_size=instrument.lot_size,
+        )
+        freeze_text = (
+            f"{freeze} (configured fallback; OpenAlgo did not provide one)"
+            if instrument.freeze_qty is None
+            else f"{freeze} (from OpenAlgo)"
+        )
+        print_fn(
+            f"NIFTY option lot size: {instrument.lot_size}, "
+            f"tick size: {instrument.tick_size}, freeze quantity: {freeze_text}"
+        )
+        step = master.infer_strike_step(expiry, strikes[len(strikes) // 2])
+        print_fn(f"Strike step inferred from listed strikes: {step:g}")
+    except Exception as exc:  # noqa: BLE001
+        print_fn(f"INSTRUMENT CHECK: FAILED - {exc}")
+        return 1
+    print_fn("INSTRUMENT CHECK: OK")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Instrument master utilities")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="load the real NFO master and print a plain-English check",
+    )
+    args = parser.parse_args(argv)
+    if not args.check:
+        parser.print_help()
+        return 1
+
+    from .config import load_config
+    from .oa_client import OpenAlgoClient
+    from .system_utils import JsonlLogger
+
+    config = load_config()
+    logger = JsonlLogger(None, secrets=(config.env.api_key,))
+    client = OpenAlgoClient(
+        api_key=config.env.api_key,
+        host=config.env.host,
+        ws_url=config.env.ws_url,
+        strategy_name=config.env.strategy_name,
+        logger=logger,
+    )
+    try:
+        client.connect()
+        return check_instruments(
+            client,
+            today=now_ist().date(),
+            fallback_freeze_qty=config.strategy.fallback_freeze_qty_nifty,
+        )
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":  # pragma: no cover - CLI
+    raise SystemExit(main())
 
 
 __all__ = [

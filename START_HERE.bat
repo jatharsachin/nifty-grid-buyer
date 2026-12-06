@@ -30,6 +30,7 @@ echo   5. Run backtest and open the report
 echo   6. Replay recorded days
 echo   7. Run all tests
 echo   8. Show today's summary
+echo   9. Check instruments (works on holidays)
 echo   0. Exit
 echo.
 set "CHOICE="
@@ -43,6 +44,7 @@ if "!CHOICE!"=="5" goto opt5
 if "!CHOICE!"=="6" goto opt6
 if "!CHOICE!"=="7" goto opt7
 if "!CHOICE!"=="8" goto opt8
+if "!CHOICE!"=="9" goto opt9
 if "!CHOICE!"=="0" goto goodbye
 echo Please type a number from the list.
 pause
@@ -87,6 +89,10 @@ goto menu
 
 :opt8
 call "8_TODAY_SUMMARY.bat"
+goto menu
+
+:opt9
+call "9_CHECK_INSTRUMENTS.bat"
 goto menu
 
 :goodbye
