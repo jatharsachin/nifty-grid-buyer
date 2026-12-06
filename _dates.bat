@@ -14,6 +14,7 @@ set /p DEFAULT_END=<"%TEMP%\nifty_default_end.txt"
 exit /b 0
 
 :ask_range
+call :today
 call :default_dates
 echo Press Enter to accept the date shown in brackets.
 echo.
@@ -26,6 +27,10 @@ if errorlevel 1 (
     echo That date is not valid. Please type it like 2026-01-31.
     goto ask_start
 )
+if defined TODAY if "%START%" GTR "%TODAY%" (
+    echo That date is in the future. Please enter today or an earlier date.
+    goto ask_start
+)
 :ask_end
 set "END="
 set /p "END=End date YYYY-MM-DD [%DEFAULT_END%]: "
@@ -35,6 +40,20 @@ if errorlevel 1 (
     echo That date is not valid. Please type it like 2026-01-31.
     goto ask_end
 )
+if defined TODAY if "%END%" GTR "%TODAY%" (
+    echo That date is in the future. Please enter today or an earlier date.
+    goto ask_end
+)
+if "%END%" LSS "%START%" (
+    echo End date is before start date. Please enter the dates again.
+    goto ask_start
+)
+exit /b 0
+
+:today
+set "TODAY="
+powershell -NoProfile -Command "(Get-Date).ToString('yyyy-MM-dd')" > "%TEMP%\nifty_today.txt" 2>nul
+set /p TODAY=<"%TEMP%\nifty_today.txt"
 exit /b 0
 
 :validate_date
